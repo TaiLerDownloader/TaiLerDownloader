@@ -6,6 +6,8 @@
   <img src="https://img.shields.io/badge/License-AGPL--3.0-green.svg" alt="License">
 </div>
 
+# 重要提示：项目暂时已暂停开发，功能相对不完善，但您仍然可以测试，反馈 Bug 。当我再次拥有时间时，我将会继续开发！
+
 > Copyright © 2026 - present TT23XRStudio 保留所有权利
 
 > **⚠️ 法律状态提示**  
