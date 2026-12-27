@@ -56,7 +56,7 @@ jobs:
 
     steps:
       - name: 📥 检出代码
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: 🦀 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@stable
@@ -82,7 +82,7 @@ jobs:
           echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
 
       - name: 📦 缓存 Cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -141,7 +141,7 @@ jobs:
 
       - name: 📦 使用 UPX 5.1.1 压缩 Linux 产物
         if: runner.os == 'Linux'
-        uses: crazy-max/ghaction-upx@v3
+        uses: crazy-max/ghaction-upx@v4
         with:
           version: v5.1.1
           files: ${{ matrix.artifact_name }}
@@ -153,7 +153,7 @@ jobs:
         run: strip -S ${{ matrix.artifact_name }}
 
       - name: 📤 上传产物
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.artifact_name }}
@@ -176,7 +176,7 @@ jobs:
 
     steps:
       - name: 📥 检出代码
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: 🦀 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@stable
@@ -188,7 +188,7 @@ jobs:
           rustup target add ${{ matrix.target }} || true
 
       - name: 📦 缓存 Cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -217,7 +217,7 @@ jobs:
           strip -S TaiLerDownloader_ios_${{ matrix.suffix }}.dylib
 
       - name: 📤 上传产物
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: TaiLerDownloader_ios_${{ matrix.suffix }}.dylib
           path: TaiLerDownloader_ios_${{ matrix.suffix }}.dylib
@@ -251,7 +251,7 @@ jobs:
 
     steps:
       - name: 📥 检出代码
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: 🦀 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@stable
@@ -264,7 +264,7 @@ jobs:
           sudo apt-get install -y cmake clang llvm
 
       - name: 📦 缓存 Cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -313,7 +313,7 @@ jobs:
           esac
 
       - name: 📤 上传产物
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: TaiLerDownloader_android_${{ matrix.suffix }}.so
           path: TaiLerDownloader_android_${{ matrix.suffix }}.so
@@ -338,7 +338,7 @@ jobs:
 
     steps:
       - name: 📥 检出代码
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
 
       - name: 🔧 安装系统依赖 (CMake + Clang/LLVM，boring-sys2 依赖)
@@ -438,7 +438,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: 📦 缓存 Cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -594,14 +594,14 @@ jobs:
       #     upx --best --lzma "$ARTIFACT"
 
       - name: 📦 使用 UPX 5.1.1 压缩产物
-        uses: crazy-max/ghaction-upx@v3
+        uses: crazy-max/ghaction-upx@v4
         with:
           version: v5.1.1
           files: TaiLerDownloader_harmony_${{ matrix.suffix }}.so
           args: --best --lzma
 
       - name: 📤 上传产物
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: TaiLerDownloader_harmony_${{ matrix.suffix }}.so
           path: TaiLerDownloader_harmony_${{ matrix.suffix }}.so
@@ -630,10 +630,10 @@ jobs:
 
     steps:
       - name: 📥 检出代码
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: 📥 下载构建产物
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ${{ matrix.artifact }}
           path: .
@@ -644,7 +644,7 @@ jobs:
         run: mv ${{ matrix.artifact }} TaiLerDownloader.dylib
 
       - name: 🐍 安装 Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
@@ -692,7 +692,7 @@ jobs:
 
     steps:
       - name: 📥 下载所有产物
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
 
@@ -731,7 +731,7 @@ jobs:
           7z a -t7z -m0=lzma2 -mx=9 ../TaiLerDownloader-${{ github.ref_name }}.7z *
 
       - name: 🚀 创建 GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: TaiLerDownloader-${{ github.ref_name }}.7z
           generate_release_notes: true
