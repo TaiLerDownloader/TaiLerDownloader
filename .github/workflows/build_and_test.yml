@@ -229,6 +229,11 @@ jobs:
   build-android:
     runs-on: ubuntu-latest
     name: TaiLerDownloader_android.so (Android)
+    env:
+      # NDK r30 的 sys/cdefs.h 拒绝无 API 版本的 target triple，bindgen 需显式指定版本化 triple
+      BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android: "--target=aarch64-linux-android21"
+      BINDGEN_EXTRA_CLANG_ARGS_armv7_linux_androideabi: "--target=armv7a-linux-androideabi21"
+      BINDGEN_EXTRA_CLANG_ARGS_x86_64_linux_android: "--target=x86_64-linux-android21"
     strategy:
       fail-fast: false
       matrix:
