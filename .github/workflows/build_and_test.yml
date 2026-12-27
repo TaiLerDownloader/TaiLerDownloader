@@ -229,11 +229,6 @@ jobs:
   build-android:
     runs-on: ubuntu-latest
     name: TaiLerDownloader_android.so (Android)
-    env:
-      # NDK r30 的 sys/cdefs.h 拒绝无 API 版本的 target triple，bindgen 需显式指定版本化 triple
-      BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android: "--target=aarch64-linux-android21"
-      BINDGEN_EXTRA_CLANG_ARGS_armv7_linux_androideabi: "--target=armv7a-linux-androideabi21"
-      BINDGEN_EXTRA_CLANG_ARGS_x86_64_linux_android: "--target=x86_64-linux-android21"
     strategy:
       fail-fast: false
       matrix:
@@ -241,12 +236,18 @@ jobs:
           - abi: arm64-v8a
             target: aarch64-linux-android
             suffix: arm64
+            clang_target: aarch64-linux-android21
+            sysroot_target: aarch64-linux-android
           - abi: armeabi-v7a
             target: armv7-linux-androideabi
             suffix: armv7
+            clang_target: armv7a-linux-androideabi21
+            sysroot_target: arm-linux-androideabi
           - abi: x86_64
             target: x86_64-linux-android
             suffix: x86_64
+            clang_target: x86_64-linux-android21
+            sysroot_target: x86_64-linux-android
 
     steps:
       - name: 📥 检出代码
@@ -282,10 +283,15 @@ jobs:
           export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
           echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
           ls "$ANDROID_NDK_HOME" | head -5
-          cargo ndk \
-            --target ${{ matrix.abi }} \
-            --platform 21 \
-            build --release --features android
+          # NDK r30 的 sys/cdefs.h 拒绝无 API 版本的 target triple；cargo-ndk 会写入
+          # BINDGEN_EXTRA_CLANG_ARGS_<下划线> 且不带 API 版本，bindgen 会优先读取带连字符的
+          # TARGET 原始变量名，因此用 env 注入带版本化的完整参数。
+          NDK_SYSROOT="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+          env "BINDGEN_EXTRA_CLANG_ARGS_${{ matrix.target }}=--sysroot=${NDK_SYSROOT} -I${NDK_SYSROOT}/usr/include/${{ matrix.sysroot_target }} --target=${{ matrix.clang_target }}" \
+            cargo ndk \
+              --target ${{ matrix.abi }} \
+              --platform 21 \
+              build --release --features android
 
       - name: 📋 重命名产物
         run: |
