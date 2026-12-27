@@ -1,7 +1,7 @@
 <div align="center">
   <h1>TLD Core TaiLerDownloader Core</h1>
   <p>一个高性能、跨平台、多语言可调用的下载引擎内核</p>
-  <img src="https://img.shields.io/badge/Rust-1.85+-orange.svg" alt="Rust Version">
+  <img src="https://img.shields.io/badge/Rust-1.98+-orange.svg" alt="Rust Version">
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS%20%7C%20Android%20%7C%20iOS%20%7C%20HarmonyOS-blue.svg" alt="Platform">
   <img src="https://img.shields.io/badge/License-AGPL--3.0-green.svg" alt="License">
 </div>

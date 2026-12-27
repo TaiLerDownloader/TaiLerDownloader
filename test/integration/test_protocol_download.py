@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import socket
+import ssl
 import time
 from pathlib import Path
 
@@ -19,12 +20,42 @@ import pytest
 from test.server.test_server import md5_file
 
 
-def _require_network(host: str, port: int, timeout: float = 3.0):
+def _require_network(host: str, port: int, timeout: float = 3.0, tls: bool = False):
+    """外部网络预检：不可达时 skip；tls=True 时额外验证 TLS 握手（匹配下载器直连行为）。"""
     try:
-        with socket.create_connection((host, port), timeout=timeout):
-            pass
+        sock = socket.create_connection((host, port), timeout=timeout)
     except OSError as exc:
         pytest.skip(f"外部网络不可达 {host}:{port}: {exc}")
+    if tls:
+        try:
+            ctx = ssl.create_default_context()
+            with ctx.wrap_socket(sock, server_hostname=host):
+                pass
+        except OSError as exc:
+            sock.close()
+            pytest.skip(f"外部 TLS 不可达 {host}:{port}: {exc}")
+    else:
+        sock.close()
+
+
+def _looks_like_network_error(message: str) -> bool:
+    """区分 runner 出网失败与产品逻辑缺陷，只有网络类错误才允许 skip。"""
+    lower = message.lower()
+    tokens = (
+        "connect",
+        "dns",
+        "lookup",
+        "unreachable",
+        "timed out",
+        "timeout",
+        "connection refused",
+        "connection reset",
+        "no route to host",
+        "certificate",
+        "handshake",
+        "error sending request",
+    )
+    return any(token in lower for token in tokens)
 
 
 def _wait_for_md5(path: Path, expected_md5: str, timeout: float) -> bool:
@@ -85,22 +116,38 @@ class TestFTPDownload:
         _require_network("ftp.gnu.org", 21)
         ftp_url = "ftp://ftp.gnu.org/README"
         save_path = tmp_download_dir / "gnu_readme.txt"
-        dl_id = tld_instance.start(
+        errors: list[str] = []
+
+        def callback(event, msg):
+            if event.get("Type") == "err":
+                errors.append(msg.get("Error", ""))
+
+        dl = tld_instance._dl
+        dl_id = dl.get_downloader(
             urls=[ftp_url],
             save_paths=[str(save_path)],
             thread_count=2,
+            callback=callback,
         )
-        assert dl_id > 0, f"FTP start_download 应返回正数 ID, 得到 {dl_id}"
+        assert dl_id > 0, f"FTP get_downloader 应返回正数 ID, 得到 {dl_id}"
+        dl.set_retry_config(dl_id, max_retries=0)
+        assert dl.start_download_by_id(dl_id)
 
-        for _ in range(30):
+        deadline = time.time() + 30
+        while time.time() < deadline:
             if save_path.exists() and save_path.stat().st_size > 0:
                 break
-            time.sleep(1)
-        else:
-            pytest.fail(f"FTP 下载超时: {save_path} 未在 30s 内创建")
+            if errors:
+                break
+            time.sleep(0.2)
+        dl.stop_download(dl_id)
 
-        size = save_path.stat().st_size
-        assert size > 0, "FTP 下载文件为空"
+        if save_path.exists() and save_path.stat().st_size > 0:
+            assert save_path.stat().st_size > 0
+            return
+        if errors and _looks_like_network_error(" ".join(errors)):
+            pytest.skip(f"FTP 外部网络不可用: {errors[0]}")
+        pytest.fail(f"FTP 下载失败: errors={errors}, save_path={save_path}")
 
     @pytest.mark.network
     def test_ftp_invalid_path(self, tld_instance, tmp_download_dir):
@@ -129,6 +176,8 @@ class TestFTPDownload:
         while time.time() < deadline and not errors:
             time.sleep(0.1)
         dl.stop_download(dl_id)
+        if errors and _looks_like_network_error(" ".join(errors)):
+            pytest.skip(f"FTP 外部网络不可用: {errors[0]}")
         assert errors, "无效 FTP 路径应产生 err 事件"
 
 
@@ -227,44 +276,78 @@ class TestHTTP3Probe:
     @pytest.mark.network
     def test_http3_probe_cloudflare(self, tld_instance, tmp_download_dir):
         """对 cloudflare.com 发起 HTTP 下载，验证 H3 探测 + QUIC/HTTP 回退下载成功。"""
-        _require_network("cloudflare.com", 443)
+        _require_network("cloudflare.com", 443, tls=True)
         h3_url = "https://cloudflare.com/cdn-cgi/trace"
         save_path = tmp_download_dir / "h3_test.txt"
-        dl_id = tld_instance.start(
+        errors: list[str] = []
+
+        def callback(event, msg):
+            if event.get("Type") == "err":
+                errors.append(msg.get("Error", ""))
+
+        dl = tld_instance._dl
+        dl_id = dl.get_downloader(
             urls=[h3_url],
             save_paths=[str(save_path)],
             thread_count=2,
+            callback=callback,
         )
-        assert dl_id > 0, f"HTTP/3 start_download 应返回正数 ID, 得到 {dl_id}"
+        assert dl_id > 0, f"HTTP/3 get_downloader 应返回正数 ID, 得到 {dl_id}"
+        dl.set_retry_config(dl_id, max_retries=0)
+        assert dl.start_download_by_id(dl_id)
 
-        for _ in range(20):
+        deadline = time.time() + 20
+        while time.time() < deadline:
             if save_path.exists() and save_path.stat().st_size > 0:
                 break
-            time.sleep(1)
-        else:
-            pytest.fail(f"HTTP/3/H3 回退下载超时: {save_path} 未下载到内容")
+            if errors:
+                break
+            time.sleep(0.2)
+        dl.stop_download(dl_id)
 
-        content = save_path.read_text(encoding="utf-8", errors="ignore")
-        assert "=" in content, f"下载内容不像 cloudflare trace: {content[:100]!r}"
+        if save_path.exists() and save_path.stat().st_size > 0:
+            content = save_path.read_text(encoding="utf-8", errors="ignore")
+            assert "=" in content, f"下载内容不像 cloudflare trace: {content[:100]!r}"
+            return
+        if errors and _looks_like_network_error(" ".join(errors)):
+            pytest.skip(f"外部网络不可用（runner 出网受限）: {errors[0]}")
+        pytest.fail(f"HTTP/3/H3 回退下载失败: errors={errors}, save_path={save_path}")
 
     @pytest.mark.network
     def test_http3_probe_negative(self, tld_instance, tmp_download_dir):
         """对不支持 H3 的服务器发起 HTTP 下载，应回退到 HTTP。"""
-        _require_network("httpbin.org", 443)
+        _require_network("httpbin.org", 443, tls=True)
         http_url = "https://httpbin.org/bytes/1024"
         save_path = tmp_download_dir / "http_fallback.bin"
-        dl_id = tld_instance.start(
+        errors: list[str] = []
+
+        def callback(event, msg):
+            if event.get("Type") == "err":
+                errors.append(msg.get("Error", ""))
+
+        dl = tld_instance._dl
+        dl_id = dl.get_downloader(
             urls=[http_url],
             save_paths=[str(save_path)],
             thread_count=2,
+            callback=callback,
         )
         assert dl_id > 0
+        dl.set_retry_config(dl_id, max_retries=0)
+        assert dl.start_download_by_id(dl_id)
 
-        for _ in range(20):
+        deadline = time.time() + 20
+        while time.time() < deadline:
             if save_path.exists() and save_path.stat().st_size == 1024:
                 break
-            time.sleep(1)
-        else:
-            pytest.fail(f"HTTP 回退下载超时或大小不符: {save_path}")
+            if errors:
+                break
+            time.sleep(0.2)
+        dl.stop_download(dl_id)
 
-        assert save_path.stat().st_size == 1024
+        if save_path.exists() and save_path.stat().st_size == 1024:
+            assert save_path.stat().st_size == 1024
+            return
+        if errors and _looks_like_network_error(" ".join(errors)):
+            pytest.skip(f"外部网络不可用（runner 出网受限）: {errors[0]}")
+        pytest.fail(f"HTTP 回退下载失败: errors={errors}, save_path={save_path}")
