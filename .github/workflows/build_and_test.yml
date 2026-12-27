@@ -356,9 +356,22 @@ jobs:
           mkdir -p "$SDK_DIR" && cd "$SDK_DIR"
 
           echo "📥 从 GitHub mirror 下载 OHOS SDK $SDK_VERSION ..."
-          gh release download "$SDK_VERSION" \
-            --pattern 'ohos-sdk-windows_linux-public.tar.gz*' \
-            --repo openharmony-rs/ohos-sdk
+          download_ok=0
+          for attempt in 1 2 3; do
+            rm -f ohos-sdk-windows_linux-public.tar.gz*
+            if gh release download "$SDK_VERSION" \
+              --pattern 'ohos-sdk-windows_linux-public.tar.gz*' \
+              --repo openharmony-rs/ohos-sdk; then
+              download_ok=1
+              break
+            fi
+            echo "⚠️ OHOS SDK 下载失败（第 $attempt 次），10 秒后重试..."
+            sleep 10
+          done
+          if [ "$download_ok" != "1" ]; then
+            echo "❌ OHOS SDK 下载失败"
+            exit 1
+          fi
 
           # 合并分片文件（如果有）
           if ls ohos-sdk-windows_linux-public.tar.gz.a? 1>/dev/null 2>&1; then
