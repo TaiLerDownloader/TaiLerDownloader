@@ -32,6 +32,9 @@ md5 = "0.8"
 sha2 = "0.11"
 hex = "0.4"
 
+[patch.crates-io]
+librqbit-dualstack-sockets = { git = "https://github.com/zerx-lab/librqbit-dualstack-sockets", branch = "fix/apple-bind-device" }
+
 [dependencies.suppaftp]
 version = "13.1.0"
 default-features = false
