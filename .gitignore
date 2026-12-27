@@ -20,11 +20,11 @@ ToDo
 # Rust
 target/
 **/*.rs.bk
-Cargo.lock
 .*/
 .*
 .gradle/
 *.lock
+!Cargo.lock
 
 
 !.github/
