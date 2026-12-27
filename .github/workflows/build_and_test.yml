@@ -1,6 +1,7 @@
 name: TaiLerDownloader Next — 跨平台构建与测试
 
 on:
+  workflow_dispatch:
   push:
     branches: [main, develop]
     tags: ['v*', 'test_v*']
