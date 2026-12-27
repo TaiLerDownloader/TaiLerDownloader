@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::net::SocketAddr;
 use tokio::sync::RwLock;
 use bytes::Buf;
+use rustls::crypto::aws_lc_rs;
 
 use super::downloader_interface::{Downloader, BaseDownloader};
 use super::downloader::{DownloadTask, DownloadConfig};
@@ -31,20 +32,14 @@ impl HTTP3Downloader {
         }
     }
 
-    #[allow(deprecated)]
-    fn default_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-        match rustls::crypto::CryptoProvider::get_default() {
-            Some(provider) => provider.clone(),
-            None => Arc::new(rustls::crypto::ring::default_provider()),
-        }
-    }
-
     /// Build rustls TLS config for QUIC
     fn build_tls_config() -> Result<Arc<rustls::ClientConfig>, Box<dyn std::error::Error + Send + Sync>> {
         let mut root_store = rustls::RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
-        let tls_config = rustls::ClientConfig::builder_with_provider(Self::default_crypto_provider())
+        let provider = Arc::new(aws_lc_rs::default_provider());
+
+        let tls_config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| format!("TLS protocol versions failed: {}", e))?
             .with_root_certificates(root_store)

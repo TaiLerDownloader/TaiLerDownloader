@@ -101,14 +101,15 @@ impl russh::client::Handler for SshHandler {
 
     fn check_server_key(
         &mut self,
-        server_public_key: &russh::keys::ssh_key::PublicKey,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
         let host = self.host.clone();
         let accept = self.accept_new.load(std::sync::atomic::Ordering::SeqCst);
 
         async move {
-            let algo = format!("{:?}", server_public_key.algorithm());
-            let fp = format!("{:?}", server_public_key.fingerprint(russh::keys::HashAlg::Sha256));
+            let public_key = server_public_key.public_key();
+            let algo = format!("{:?}", public_key.algorithm());
+            let fp = format!("{:?}", public_key.fingerprint(russh::keys::HashAlg::Sha256));
 
             if let Some(saved) = KNOWN_HOSTS.get(&host).await {
                 let accepted = saved == fp;
