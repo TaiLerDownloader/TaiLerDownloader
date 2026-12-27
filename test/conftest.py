@@ -33,6 +33,7 @@ def dll_path() -> Path:
     if os.name == "nt":
         candidates = [
             PROJECT_ROOT / "TaiLerDownloader.dll",
+            PROJECT_ROOT / "TaiLerDownloader_arm64.dll",
             PROJECT_ROOT / "target/release/TaiLerDownloader.dll",
             PROJECT_ROOT / "target/debug/TaiLerDownloader.dll",
         ]
@@ -40,16 +41,24 @@ def dll_path() -> Path:
         candidates = [
             PROJECT_ROOT / "TaiLerDownloader.dylib",
             PROJECT_ROOT / "TaiLerDownloader_arm64.dylib",
+            PROJECT_ROOT / "libTaiLerDownloader.dylib",
             PROJECT_ROOT / "target/release/TaiLerDownloader.dylib",
             PROJECT_ROOT / "target/release/TaiLerDownloader_arm64.dylib",
+            PROJECT_ROOT / "target/release/libTaiLerDownloader.dylib",
             PROJECT_ROOT / "target/debug/TaiLerDownloader.dylib",
             PROJECT_ROOT / "target/debug/TaiLerDownloader_arm64.dylib",
+            PROJECT_ROOT / "target/debug/libTaiLerDownloader.dylib",
         ]
     else:
         candidates = [
             PROJECT_ROOT / "TaiLerDownloader.so",
+            PROJECT_ROOT / "TaiLerDownloader_arm64.so",
+            PROJECT_ROOT / "libTaiLerDownloader.so",
             PROJECT_ROOT / "target/release/TaiLerDownloader.so",
+            PROJECT_ROOT / "target/release/TaiLerDownloader_arm64.so",
+            PROJECT_ROOT / "target/release/libTaiLerDownloader.so",
             PROJECT_ROOT / "target/debug/TaiLerDownloader.so",
+            PROJECT_ROOT / "target/debug/libTaiLerDownloader.so",
         ]
 
     for p in candidates:
@@ -76,17 +85,17 @@ def tld_interface():
 # ── 本地测试服务器（供 integration / stability 共用） ──
 
 @pytest.fixture(scope="session")
-def test_server_port() -> int:
-    return 18080
-
-
-@pytest.fixture(scope="session")
-def test_server(test_server_port: int):
+def test_server():
     from server.test_server import TestServer
-    server = TestServer(port=test_server_port)
+    server = TestServer()
     server.start()
     yield server
     server.stop()
+
+
+@pytest.fixture(scope="session")
+def test_server_port(test_server) -> int:
+    return test_server.port
 
 
 @pytest.fixture

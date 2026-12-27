@@ -13,7 +13,7 @@ use super::file_utils::create_download_file;
 /// Converts ED2K to HTTP via public gateway: https://ed2k.lyoko.io/hash/<hash>
 pub struct ED2KDownloader {
     base: BaseDownloader,
-    monitor: Option<Arc<PerformanceMonitor>>,
+    monitor: Arc<PerformanceMonitor>,
 }
 
 /// Parsed ED2K link info
@@ -26,7 +26,7 @@ struct Ed2kInfo {
 
 impl ED2KDownloader {
     pub async fn new(config: Arc<RwLock<DownloadConfig>>) -> Self {
-        let monitor = super::performance_monitor::get_global_monitor().await;
+        let monitor = { config.read().await.monitor.clone() };
         ED2KDownloader {
             base: BaseDownloader {
                 config: Some(config),
@@ -105,25 +105,28 @@ impl Downloader for ED2KDownloader {
         eprintln!("ED2K Download: {} ({} bytes, hash={})",
             ed2k_info.name, ed2k_info.size, ed2k_info.hash);
 
-        if let Some(ref monitor) = self.monitor {
-            monitor.set_total_bytes(ed2k_info.size as i64);
-        }
+        self.monitor.set_total_bytes(ed2k_info.size as i64);
+
+        let config = self.base.config.as_ref().unwrap().clone();
+        let token = config
+            .read()
+            .await
+            .cancel_token
+            .clone()
+            .unwrap_or_else(tokio_util::sync::CancellationToken::new);
+        let proxy = super::http_downloader::current_proxy(&config).await;
+        let client = super::http_downloader::get_client(proxy.as_deref()).await?;
 
         // Build HTTP gateway URL (lyoko.io ED2K gateway)
         let gateway_url = format!("https://ed2k.lyoko.io/hash/{}", ed2k_info.hash);
         eprintln!("Downloading via HTTP gateway: {}", gateway_url);
 
-        // Use reqwest for streaming download
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .user_agent("Mozilla/5.0 (compatible; TTHSDNext)")
-            .build()
-            .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
-
         // Try gateway request, return friendly error on failure
-        let response = client.get(&gateway_url)
-            .send().await
-            .map_err(|e| format!("ED2K gateway request failed ({}): {}", gateway_url, e))?;
+        let response = tokio::select! {
+            _ = token.cancelled() => return Err("cancelled".into()),
+            res = client.get(&gateway_url).send() => res
+                .map_err(|e| format!("ED2K gateway request failed ({}): {}", gateway_url, e))?,
+        };
 
         let status = response.status();
         if !status.is_success() {
@@ -135,9 +138,7 @@ impl Downloader for ED2KDownloader {
         }
 
         let total = response.content_length().unwrap_or(ed2k_info.size) as i64;
-        if let Some(ref monitor) = self.monitor {
-            monitor.set_total_bytes(total);
-        }
+        self.monitor.set_total_bytes(total);
 
         let mut file = create_download_file(&task.save_path, Some(total)).await?;
 
@@ -147,14 +148,20 @@ impl Downloader for ED2KDownloader {
         use futures::StreamExt;
         use tokio::io::AsyncWriteExt;
 
-        while let Some(chunk) = stream.next().await {
-            let bytes = chunk.map_err(|e| format!("Stream read error: {}", e))?;
+        loop {
+            let chunk = tokio::select! {
+                _ = token.cancelled() => return Err("cancelled".into()),
+                item = stream.next() => item,
+            };
+            let bytes = match chunk {
+                Some(Ok(bytes)) => bytes,
+                Some(Err(e)) => return Err(format!("Stream read error: {}", e).into()),
+                None => break,
+            };
             file.write_all(&bytes).await
                 .map_err(|e| format!("Write failed: {}", e))?;
             downloaded += bytes.len() as i64;
-            if let Some(ref monitor) = self.monitor {
-                monitor.add_bytes(bytes.len() as i64).await;
-            }
+            self.monitor.add_bytes(bytes.len() as i64).await;
         }
 
         eprintln!("ED2K download complete: {:.2} MB ({})",
@@ -179,7 +186,7 @@ impl Default for ED2KDownloader {
     fn default() -> Self {
         ED2KDownloader {
             base: BaseDownloader::new(),
-            monitor: None,
+            monitor: Arc::new(PerformanceMonitor::new()),
         }
     }
 }

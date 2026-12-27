@@ -4,6 +4,7 @@ use std::time::Instant;
 use tokio::sync::RwLock;
 use std::sync::atomic::{AtomicI64, Ordering};
 
+#[derive(Debug)]
 pub struct PerformanceMonitor {
     start_time: Instant,
     total_bytes: Arc<AtomicI64>,
@@ -160,17 +161,4 @@ impl PerformanceMonitor {
             println!("运行时间: {:.1} 秒", elapsed_time);
         }
     }
-}
-
-static GLOBAL_MONITOR: tokio::sync::OnceCell<Arc<PerformanceMonitor>> = tokio::sync::OnceCell::const_new();
-
-pub async fn get_global_monitor() -> Option<Arc<PerformanceMonitor>> {
-    GLOBAL_MONITOR.get_or_init(|| async {
-        Arc::new(PerformanceMonitor::new())
-    }).await.clone().into()
-}
-
-pub fn get_global_monitor_blocking() -> Option<Arc<PerformanceMonitor>> {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    rt.block_on(get_global_monitor())
 }

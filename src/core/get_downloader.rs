@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use super::downloader::DownloadConfig;
+use super::downloader::{DownloadConfig, DownloadTask};
 use super::downloader_interface::Downloader;
 use super::http_downloader::HTTPDownloader;
 
@@ -44,9 +44,15 @@ pub async fn get_downloader(
         Protocol::Http => {
             #[cfg(feature = "http3")]
             {
-                if probe_h3_support(&url).await {
-                    eprintln!("Server supports HTTP/3, using QUIC download");
-                    return Box::new(HTTP3Downloader::new(config).await) as Box<dyn Downloader>;
+                let probe_task = {
+                    let cfg = config.read().await;
+                    cfg.tasks.first().cloned()
+                };
+                if let Some(ref probe_task) = probe_task {
+                    if probe_h3_support(&url, &config, probe_task).await {
+                        eprintln!("Server supports HTTP/3, using QUIC download");
+                        return Box::new(HTTP3Downloader::new(config).await) as Box<dyn Downloader>;
+                    }
                 }
             }
             Box::new(HTTPDownloader::new(config).await) as Box<dyn Downloader>
@@ -71,20 +77,22 @@ pub async fn get_downloader(
 /// Send HEAD request, check if Alt-Svc header contains h3
 /// Timeout 800ms, return false on failure (non-blocking)
 #[cfg(feature = "http3")]
-async fn probe_h3_support(url: &str) -> bool {
+async fn probe_h3_support(url: &str, config: &Arc<RwLock<DownloadConfig>>, probe_task: &DownloadTask) -> bool {
     use std::time::Duration;
 
-    // Reuse global HTTP client (if available), otherwise create temporary
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_millis(800))
-        .build()
-    {
+    let proxy = super::http_downloader::current_proxy(config).await;
+    let client = match super::http_downloader::get_client(proxy.as_deref()).await {
         Ok(c) => c,
         Err(_) => return false,
     };
 
-    match client.head(url).send().await {
-        Ok(resp) => {
+    let headers = match super::http_downloader::build_request_headers(config, probe_task, None).await {
+        Ok(h) => h,
+        Err(_) => return false,
+    };
+
+    match tokio::time::timeout(Duration::from_millis(800), client.head(url).headers(headers).send()).await {
+        Ok(Ok(resp)) => {
             // Check Alt-Svc header: h3="..." or h3-29="..."
             resp.headers()
                 .get("alt-svc")
@@ -95,7 +103,7 @@ async fn probe_h3_support(url: &str) -> bool {
                 })
                 .unwrap_or(false)
         }
-        Err(_) => false,
+        _ => false,
     }
 }
 

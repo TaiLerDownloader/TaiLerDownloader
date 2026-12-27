@@ -77,8 +77,8 @@ class TestMultiFileDownload:
 
 @pytest.mark.integration
 class TestPauseResume:
-    def test_pause_then_resume(self, tld_instance, base_url, tmp_download_dir):
-        from scripts.tld_interface import TLDownloader
+    def test_pause_then_resume(self, tld_instance, base_url, tmp_download_dir, manifest):
+        from test.server.test_server import md5_file
 
         def _collector(events):
             def cb(event, msg):
@@ -90,24 +90,45 @@ class TestPauseResume:
 
         dl = tld_instance._dl
         events = []
-        dl_id = dl.start_download(
+        dl_id = dl.get_downloader(
             urls=[url],
             save_paths=[save_path],
             thread_count=8,
-            chunk_size_mb=2,
+            chunk_size_mb=1,
             callback=_collector(events),
         )
         assert dl_id > 0
-        time.sleep(2)
+        assert dl.set_speed_limit(dl_id, 1024 * 1024), "设置限速失败"
+        assert dl.start_download_by_id(dl_id)
 
-        paused = dl.pause_download(dl_id)
-        assert paused, "暂停失败"
-        time.sleep(1)
+        time.sleep(1.0)
+        assert dl.pause_download(dl_id), "暂停失败"
+        size_at_pause = Path(save_path).stat().st_size if Path(save_path).exists() else 0
+        assert size_at_pause < 10 * 1024 * 1024, "暂停时不应已下载完成"
+        time.sleep(0.5)
+        size_after_wait = Path(save_path).stat().st_size if Path(save_path).exists() else 0
+        assert size_after_wait == size_at_pause, "暂停后不应继续写入文件"
 
-        resumed = dl.resume_download(dl_id)
-        assert resumed, "恢复失败"
-        time.sleep(2)
+        start_resume = time.time()
+        assert dl.resume_download(dl_id), "恢复失败"
+        assert time.time() - start_resume < 1.0, "resume_download 应异步立即返回"
 
+        deadline = time.time() + 25
+        while time.time() < deadline:
+            if Path(save_path).exists() and md5_file(save_path) == str(manifest["large_10mb.bin"]["md5"]):
+                break
+            time.sleep(0.2)
+        else:
+            pytest.fail("恢复后未在超时时间内完成下载")
+
+        assert md5_file(save_path) == str(manifest["large_10mb.bin"]["md5"])
+        deadline = time.time() + 5
+        while time.time() < deadline and not any(e.get("Type") == "end" for e, _ in events):
+            time.sleep(0.05)
+        event_types = [e.get("Type") for e, _ in events]
+        assert event_types.count("start") == 1, f"resume 不应重复发送 start: {event_types}"
+        assert event_types.count("startOne") == 1, f"resume 不应重复发送 startOne: {event_types}"
+        assert event_types[-1] == "end", f"最后事件应为 end: {event_types}"
         dl.stop_download(dl_id)
 
     def test_stop_cleanup(self, tld_instance, base_url, tmp_download_dir):

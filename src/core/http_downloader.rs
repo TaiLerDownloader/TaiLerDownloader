@@ -1,38 +1,128 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::fs::OpenOptions;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{mpsc, RwLock};
 use futures::StreamExt;
-use reqwest::{Client, header::{HeaderMap, HeaderValue, RANGE, USER_AGENT, ACCEPT, ACCEPT_LANGUAGE, ACCEPT_ENCODING, CACHE_CONTROL}};
+use reqwest::{Client, header::{HeaderMap, HeaderValue, CONTENT_LENGTH, CONTENT_RANGE, RANGE, USER_AGENT, ACCEPT, ACCEPT_LANGUAGE, ACCEPT_ENCODING, CACHE_CONTROL}};
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 use super::downloader_interface::{Downloader, BaseDownloader};
-use super::downloader::{DownloadTask, DownloadChunk, DownloadConfig, Event, EventType};
+use super::downloader::{DownloadTask, DownloadChunk, DownloadConfig, RateLimiter, UA};
 use super::performance_monitor::PerformanceMonitor;
-use super::send_message::send_message;
 use super::file_utils::create_download_file;
 
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Global HTTP client connection pool (shared by all HTTPDownloader instances)
-static GLOBAL_HTTP_CLIENT: tokio::sync::OnceCell<Client> = tokio::sync::OnceCell::const_new();
+/// 按代理地址缓存的 HTTP 客户端（空字符串代表直连/禁用系统代理）
+static CLIENT_CACHE: once_cell::sync::Lazy<tokio::sync::Mutex<std::collections::HashMap<String, Client>>> =
+    once_cell::sync::Lazy::new(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
 
-/// Get global reusable HTTP Client (using Chrome 133 TLS fingerprint)
-async fn get_global_client() -> Client {
-    GLOBAL_HTTP_CLIENT.get_or_init(|| async {
-        use rquest_util::Emulation;
+/// 获取可复用的 HTTP Client（Chrome 133 TLS 指纹），支持可选代理
+pub(crate) async fn get_client(proxy_url: Option<&str>) -> Result<Client, Box<dyn std::error::Error + Send + Sync>> {
+    let key = proxy_url.unwrap_or("").trim().to_string();
+    {
+        let cache = CLIENT_CACHE.lock().await;
+        if let Some(client) = cache.get(&key) {
+            return Ok(client.clone());
+        }
+    }
 
-        Client::builder()
-            .emulation(Emulation::Chrome133)
-            .connect_timeout(Duration::from_secs(15))
-            .pool_idle_timeout(Duration::from_secs(90))
-            .pool_max_idle_per_host(32)
-            .tcp_keepalive(Duration::from_secs(30))
-            .tcp_nodelay(true)
-            .build()
-            .expect("Failed to create HTTP client")
-    }).await.clone()
+    use rquest_util::Emulation;
+
+    let mut builder = Client::builder()
+        .emulation(Emulation::Chrome133)
+        .connect_timeout(Duration::from_secs(15))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(32)
+        .tcp_keepalive(Duration::from_secs(30))
+        .tcp_nodelay(true)
+        .no_proxy();
+
+    if !key.is_empty() {
+        let proxy = reqwest::Proxy::all(&key)
+            .map_err(|e| format!("Invalid proxy URL '{}': {}", key, e))?;
+        builder = builder.proxy(proxy);
+    }
+
+    let client = builder.build().map_err(|e| format!("Failed to create HTTP client: {}", e))?;
+    let mut cache = CLIENT_CACHE.lock().await;
+    cache.insert(key, client.clone());
+    Ok(client)
+}
+
+/// 构建统一请求头：默认头 + 自定义 UA + 全局 headers + 任务 headers（任务级覆盖全局级）
+pub(crate) async fn build_request_headers(
+    config: &Arc<RwLock<DownloadConfig>>,
+    task: &DownloadTask,
+    range: Option<(i64, i64)>,
+) -> Result<HeaderMap, Box<dyn std::error::Error + Send + Sync>> {
+    let (user_agent, global_headers) = {
+        let cfg = config.read().await;
+        (cfg.user_agent.clone(), cfg.headers.clone())
+    };
+
+    let mut headers = HeaderMap::new();
+    let ua = if user_agent.trim().is_empty() { UA } else { user_agent.as_str() };
+    let ua_value = HeaderValue::from_str(ua).unwrap_or_else(|_| HeaderValue::from_static(UA));
+    headers.insert(USER_AGENT, ua_value);
+    headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
+    headers.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
+    headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if let Some((start, end)) = range {
+        headers.insert(RANGE, HeaderValue::from_str(&format!("bytes={}-{}", start, end))?);
+    }
+
+    for (key, value) in global_headers {
+        if let (Ok(name), Ok(val)) = (key.parse::<reqwest::header::HeaderName>(), value.parse::<reqwest::header::HeaderValue>()) {
+            headers.insert(name, val);
+        }
+    }
+    for (key, value) in &task.headers {
+        if let (Ok(name), Ok(val)) = (key.parse::<reqwest::header::HeaderName>(), value.parse::<reqwest::header::HeaderValue>()) {
+            headers.insert(name, val);
+        }
+    }
+
+    Ok(headers)
+}
+
+pub(crate) async fn current_proxy(config: &Arc<RwLock<DownloadConfig>>) -> Option<String> {
+    config.read().await.proxy_url.clone()
+}
+
+fn parse_content_range(value: &str) -> Option<(i64, i64, Option<i64>)> {
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_s, end_s) = range_part.split_once('-')?;
+    let start = start_s.trim().parse::<i64>().ok()?;
+    let end = end_s.trim().parse::<i64>().ok()?;
+    let total = if total_part.trim() == "*" {
+        None
+    } else {
+        Some(total_part.trim().parse::<i64>().ok()?)
+    };
+    Some((start, end, total))
+}
+
+fn merge_ranges(mut ranges: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    ranges.retain(|(s, e)| *e >= *s);
+    ranges.sort_by_key(|(s, _)| *s);
+    let mut merged: Vec<(i64, i64)> = Vec::new();
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 + 1 {
+                if end > last.1 {
+                    last.1 = end;
+                }
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
 }
 
 /// Buffer Pool for memory reuse
@@ -151,8 +241,7 @@ impl DownloadStatus {
 
 pub struct HTTPDownloader {
     base: BaseDownloader,
-    client: Client,
-    monitor: Option<Arc<PerformanceMonitor>>,
+    monitor: Arc<PerformanceMonitor>,
     status: Option<DownloadStatus>,
 }
 
@@ -189,10 +278,30 @@ impl ChunkWorker {
 const MIN_REASSIGN_SIZE: i64 = 2 * 1024 * 1024;
 /// Maximum concurrent connections
 const MAX_CONNECTIONS: usize = 64;
+
+fn stop_watcher(done: &Arc<AtomicBool>, handle: &tokio::task::JoinHandle<()>) {
+    done.store(true, Ordering::Relaxed);
+    handle.abort();
+}
+
+async fn flush_pending(
+    downloaded_size: &Arc<RwLock<i64>>,
+    monitor: &Arc<PerformanceMonitor>,
+    local_downloaded: &mut i64,
+) {
+    if *local_downloaded > 0 {
+        {
+            let mut ds = downloaded_size.write().await;
+            *ds += *local_downloaded;
+        }
+        monitor.add_bytes(*local_downloaded).await;
+        *local_downloaded = 0;
+    }
+}
+
 impl HTTPDownloader {
     pub async fn new(config: Arc<RwLock<DownloadConfig>>) -> Self {
-        let client = get_global_client().await;
-        let monitor = super::performance_monitor::get_global_monitor().await;
+        let monitor = { config.read().await.monitor.clone() };
 
         HTTPDownloader {
             base: BaseDownloader {
@@ -200,58 +309,147 @@ impl HTTPDownloader {
                 running: true,
                 ..Default::default()
             },
-            client,
             monitor,
             status: None,
         }
     }
 
-    async fn get_file_size(&self, url: &str) -> Result<i64, Box<dyn std::error::Error + Send + Sync>> {
-        let response = self.client
-            .head(url)
+    async fn get_file_size(&self, task: &DownloadTask) -> Result<i64, Box<dyn std::error::Error + Send + Sync>> {
+        let config = self.base.config.as_ref().unwrap();
+        let proxy = current_proxy(config).await;
+        let client = get_client(proxy.as_deref()).await?;
+        let headers = build_request_headers(config, task, None).await?;
+
+        let mut head_status: Option<reqwest::StatusCode> = None;
+        match client.head(&task.url).headers(headers.clone()).send().await {
+            Ok(response) => {
+                if response.status().is_success() {
+                    if let Some(len) = response
+                        .headers()
+                        .get(CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse::<i64>().ok())
+                    {
+                        if len > 0 {
+                            return Ok(len);
+                        }
+                    }
+                } else {
+                    head_status = Some(response.status());
+                }
+            }
+            Err(e) => {
+                eprintln!("HEAD request failed for {}: {}", task.url, e);
+            }
+        }
+
+        // HEAD 失败或缺少 Content-Length 时回退到 Range GET
+        let mut range_headers = headers;
+        range_headers.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
+        let response = client
+            .get(&task.url)
+            .headers(range_headers)
             .send()
-            .await?;
+            .await
+            .map_err(|e| format!("HEAD failed: {}, GET fallback failed: {}", head_status.map(|s| s.to_string()).unwrap_or_else(|| "no content-length".to_string()), e))?;
 
-        if !response.status().is_success() {
-            return Err(format!("HEAD failed: {}", response.status()).into());
+        let status = response.status();
+        if status.as_u16() == 206 {
+            if let Some(total) = response
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range)
+                .and_then(|(_, _, total)| total)
+            {
+                if total > 0 {
+                    return Ok(total);
+                }
+            }
+        }
+        if status.is_success() {
+            if let Some(len) = response
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<i64>().ok())
+            {
+                if len > 0 {
+                    return Ok(len);
+                }
+            }
         }
 
-        let content_length = response
-            .headers()
-            .get(reqwest::header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<i64>().ok())
-            .ok_or_else(|| "Invalid content length")?;
-
-        if content_length <= 0 {
-            return Err("Invalid content length".into());
+        if let Some(s) = head_status {
+            return Err(format!("HEAD failed: {}", s).into());
         }
-
-        Ok(content_length)
+        Err(format!("GET fallback failed: {}", status).into())
     }
 
-    fn create_chunks(file_size: i64, chunk_size: i64, thread_count: usize) -> Vec<DownloadChunk> {
-        let min_chunks = thread_count * 2;
-        let mut chunk_size = chunk_size;
+    async fn check_range_support(
+        &self,
+        task: &DownloadTask,
+        headers: &HeaderMap,
+        client: &Client,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let mut probe_headers = headers.clone();
+        probe_headers.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
+        let response = client.get(&task.url).headers(probe_headers).send().await?;
+        let status = response.status();
+        if status.as_u16() == 206 {
+            Ok(true)
+        } else if status.is_success() {
+            Ok(false)
+        } else {
+            Err(format!("Range probe failed: {}", status).into())
+        }
+    }
 
+    fn create_chunks_for_gaps(file_size: i64, chunk_size: i64, thread_count: usize, done: &[(i64, i64)]) -> Vec<DownloadChunk> {
+        let min_chunks = thread_count.max(1) * 2;
+        let mut chunk_size = chunk_size.max(1);
         if file_size / min_chunks as i64 > chunk_size {
             chunk_size = file_size / min_chunks as i64;
             if chunk_size < 1024 * 1024 {
                 chunk_size = 1024 * 1024;
             }
         }
+        if chunk_size <= 0 {
+            chunk_size = 1024 * 1024;
+        }
+
+        // 计算尚未完成的区间
+        let mut gaps: Vec<(i64, i64)> = Vec::new();
+        let mut cursor = 0i64;
+        for (s, e) in done {
+            let s = (*s).clamp(0, file_size);
+            let e = (*e).clamp(-1, file_size - 1);
+            if e < s {
+                continue;
+            }
+            if s > cursor {
+                gaps.push((cursor, s - 1));
+            }
+            if e + 1 > cursor {
+                cursor = e + 1;
+            }
+        }
+        if cursor < file_size {
+            gaps.push((cursor, file_size - 1));
+        }
 
         let mut chunks = Vec::new();
-        let mut offset = 0;
-
-        while offset < file_size {
-            let end = std::cmp::min(offset + chunk_size - 1, file_size - 1);
-            chunks.push(DownloadChunk {
-                start_offset: offset,
-                end_offset: end,
-                done: false,
-            });
-            offset = end + 1;
+        for (gap_start, gap_end) in gaps {
+            let mut offset = gap_start;
+            while offset <= gap_end {
+                let end = std::cmp::min(offset + chunk_size - 1, gap_end);
+                chunks.push(DownloadChunk {
+                    start_offset: offset,
+                    end_offset: end,
+                    done: false,
+                });
+                offset = end + 1;
+            }
         }
 
         chunks
@@ -266,69 +464,71 @@ impl HTTPDownloader {
         end_pos: Arc<AtomicI64>,
         progress: Arc<AtomicI64>,
         downloaded_size: Arc<RwLock<i64>>,
-        _total_size: i64,
+        token: CancellationToken,
+        limiter: Arc<RateLimiter>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let config = self.base.config.as_ref().unwrap().clone();
         let current_end = end_pos.load(Ordering::Relaxed);
-        
-        let (global_headers, task_headers) = {
-            let cfg = self.base.config.as_ref().unwrap().read().await;
-            (cfg.headers.clone(), task.headers.clone())
-        };
-        
-        let mut headers = HeaderMap::new();
-        headers.insert(USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"));
-        headers.insert(RANGE, HeaderValue::from_str(&format!("bytes={}-{}", start, current_end))?);
-        headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
-        headers.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
-        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        
-        for (key, value) in global_headers {
-            if let (Ok(name), Ok(val)) = (key.parse::<reqwest::header::HeaderName>(), value.parse::<reqwest::header::HeaderValue>()) {
-                headers.insert(name, val);
-            }
-        }
-        for (key, value) in task_headers {
-            if let (Ok(name), Ok(val)) = (key.parse::<reqwest::header::HeaderName>(), value.parse::<reqwest::header::HeaderValue>()) {
-                headers.insert(name, val);
-            }
-        }
+        let proxy = current_proxy(&config).await;
+        let client = get_client(proxy.as_deref()).await?;
+        let headers = build_request_headers(&config, task, Some((start, current_end))).await?;
 
-        let response = self.client
+        let response = client
             .get(&task.url)
             .headers(headers)
             .send()
             .await?;
 
-        if !response.status().is_success() {
-            return Err(format!("Bad status: {}", response.status()).into());
+        let status = response.status();
+        if status.as_u16() != 206 {
+            return Err(format!("Range request failed: expected 206, got {}", status).into());
+        }
+        let content_range = response
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .ok_or("Missing Content-Range header in 206 response")?;
+        let (cr_start, _cr_end, _total) = parse_content_range(content_range)
+            .ok_or_else(|| format!("Invalid Content-Range header: {}", content_range))?;
+        if cr_start != start {
+            return Err(format!("Content-Range start mismatch: expected {}, got {}", start, cr_start).into());
         }
 
         let last_read = Arc::new(RwLock::new(Instant::now()));
-        let stalled_tx = Arc::new(mpsc::channel::<()>(1).0);
-
+        let (stall_tx, mut stall_rx) = mpsc::channel::<()>(1);
+        let watcher_done = Arc::new(AtomicBool::new(false));
         let last_read_clone = last_read.clone();
-        let stalled_tx_clone = stalled_tx.clone();
-        tokio::spawn(async move {
+        let watcher_done_clone = watcher_done.clone();
+        let watcher = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(5));
             loop {
                 interval.tick().await;
+                if watcher_done_clone.load(Ordering::Relaxed) {
+                    break;
+                }
                 let elapsed = {
                     let lr = last_read_clone.read().await;
                     lr.elapsed()
                 };
                 if elapsed > STALL_TIMEOUT {
-                    let _ = stalled_tx_clone.send(()).await;
+                    let _ = stall_tx.send(()).await;
                     break;
                 }
             }
         });
 
-        let mut writer = OpenOptions::new()
-            .write(true)
-            .open(&task.save_path).await?;
+        let mut writer = match OpenOptions::new().write(true).open(&task.save_path).await {
+            Ok(w) => w,
+            Err(e) => {
+                stop_watcher(&watcher_done, &watcher);
+                return Err(e.into());
+            }
+        };
 
-        writer.seek(std::io::SeekFrom::Start(start as u64)).await?;
+        if let Err(e) = writer.seek(std::io::SeekFrom::Start(start as u64)).await {
+            stop_watcher(&watcher_done, &watcher);
+            return Err(e.into());
+        }
 
         const BATCH_UPDATE_THRESHOLD: i64 = 512 * 1024;
         let mut local_downloaded = 0i64;
@@ -336,84 +536,240 @@ impl HTTPDownloader {
 
         let mut stream = response.bytes_stream();
 
-        while let Some(bytes_result) = stream.next().await {
-            let bytes = bytes_result?;
-
-            {
-                let mut lr = last_read.write().await;
-                *lr = Instant::now();
-            }
-
-            // Check if end_pos was dynamically reduced by main thread
-            let dynamic_end = end_pos.load(Ordering::Relaxed);
-            let bytes_len = bytes.len() as i64;
-
-            if current_pos + bytes_len > dynamic_end + 1 {
-                // Only write up to dynamic_end
-                let usable = (dynamic_end + 1 - current_pos).max(0) as usize;
-                if usable > 0 {
-                    writer.write_all(&bytes[..usable]).await?;
-                    local_downloaded += usable as i64;
-                    current_pos += usable as i64;
+        loop {
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => {
+                    stop_watcher(&watcher_done, &watcher);
+                    flush_pending(&downloaded_size, &self.monitor, &mut local_downloaded).await;
+                    progress.store(current_pos, Ordering::Relaxed);
+                    return Err("cancelled".into());
                 }
-                break; // Main thread reduced our range, stop downloading
-            }
-
-            writer.write_all(&bytes).await?;
-            local_downloaded += bytes_len;
-            current_pos += bytes_len;
-
-            // Update atomic progress
-            progress.store(current_pos, Ordering::Relaxed);
-
-            if local_downloaded >= BATCH_UPDATE_THRESHOLD {
-                let mut ds = downloaded_size.write().await;
-                *ds += local_downloaded;
-                drop(ds);
-
-                if let Some(ref monitor) = self.monitor {
-                    monitor.add_bytes(local_downloaded).await;
+                _ = stall_rx.recv() => {
+                    stop_watcher(&watcher_done, &watcher);
+                    flush_pending(&downloaded_size, &self.monitor, &mut local_downloaded).await;
+                    progress.store(current_pos, Ordering::Relaxed);
+                    return Err("connection stalled".into());
                 }
+                item = stream.next() => {
+                    let bytes = match item {
+                        Some(Ok(bytes)) => bytes,
+                        Some(Err(e)) => {
+                            stop_watcher(&watcher_done, &watcher);
+                            flush_pending(&downloaded_size, &self.monitor, &mut local_downloaded).await;
+                            progress.store(current_pos, Ordering::Relaxed);
+                            return Err(e.into());
+                        }
+                        None => break,
+                    };
 
-                local_downloaded = 0;
-            }
+                    {
+                        let mut lr = last_read.write().await;
+                        *lr = Instant::now();
+                    }
 
-            // Check if stalled
-            if stalled_tx.try_reserve().is_ok() {
-                return Err("connection stalled".into());
+                    let dynamic_end = end_pos.load(Ordering::Relaxed);
+                    let bytes_len = bytes.len() as i64;
+
+                    tokio::select! {
+                        _ = token.cancelled() => {
+                            stop_watcher(&watcher_done, &watcher);
+                            flush_pending(&downloaded_size, &self.monitor, &mut local_downloaded).await;
+                            progress.store(current_pos, Ordering::Relaxed);
+                            return Err("cancelled".into());
+                        }
+                        _ = limiter.throttle(&config, bytes_len as u64) => {}
+                    }
+
+                    if current_pos + bytes_len > dynamic_end + 1 {
+                        let usable = (dynamic_end + 1 - current_pos).max(0) as usize;
+                        if usable > 0 {
+                            if let Err(e) = writer.write_all(&bytes[..usable]).await {
+                                stop_watcher(&watcher_done, &watcher);
+                                return Err(e.into());
+                            }
+                            local_downloaded += usable as i64;
+                            current_pos += usable as i64;
+                            progress.store(current_pos, Ordering::Relaxed);
+                        }
+                        break;
+                    }
+
+                    if let Err(e) = writer.write_all(&bytes).await {
+                        stop_watcher(&watcher_done, &watcher);
+                        return Err(e.into());
+                    }
+                    local_downloaded += bytes_len;
+                    current_pos += bytes_len;
+                    progress.store(current_pos, Ordering::Relaxed);
+
+                    if local_downloaded >= BATCH_UPDATE_THRESHOLD {
+                        flush_pending(&downloaded_size, &self.monitor, &mut local_downloaded).await;
+                    }
+                }
             }
         }
 
-        if local_downloaded > 0 {
-            let mut ds = downloaded_size.write().await;
-            *ds += local_downloaded;
-            drop(ds);
-
-            if let Some(ref monitor) = self.monitor {
-                monitor.add_bytes(local_downloaded).await;
-            }
-        }
-
-        // Final progress update
+        stop_watcher(&watcher_done, &watcher);
+        flush_pending(&downloaded_size, &self.monitor, &mut local_downloaded).await;
         progress.store(current_pos, Ordering::Relaxed);
 
         Ok(())
     }
 
-    async fn send_error_message(&self, msg: String) {
-        if let Some(ref config) = self.base.config {
-            let event = Event {
-                event_type: EventType::Err,
-                name: "Error".to_string(),
-                show_name: String::new(),
-                id: String::new(),
-            };
+    async fn download_single_stream(
+        &self,
+        task: &DownloadTask,
+        file_size: i64,
+        headers: HeaderMap,
+        client: Client,
+        token: CancellationToken,
+        limiter: Arc<RateLimiter>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let config = self.base.config.as_ref().unwrap().clone();
+        let mut request_headers = headers;
+        request_headers.remove(RANGE);
 
-            let mut data = serde_json::Map::new();
-            data.insert("Error".to_string(), serde_json::Value::String(msg));
+        let response = client
+            .get(&task.url)
+            .headers(request_headers)
+            .send()
+            .await?;
 
-            let _ = send_message(event, data.into_iter().map(|(k, v)| (k, v)).collect(), config, &self.base.ws_client, &self.base.socket_client).await;
+        if !response.status().is_success() {
+            return Err(format!("Bad status: {}", response.status()).into());
         }
+
+        let mut file = create_download_file(&task.save_path, Some(file_size)).await?;
+        let resume_state = { config.read().await.resume_state.clone() };
+        if let Ok(mut rs) = resume_state.lock() {
+            rs.remove(&task.save_path);
+        }
+
+        let last_read = Arc::new(RwLock::new(Instant::now()));
+        let (stall_tx, mut stall_rx) = mpsc::channel::<()>(1);
+        let watcher_done = Arc::new(AtomicBool::new(false));
+        let last_read_clone = last_read.clone();
+        let watcher_done_clone = watcher_done.clone();
+        let watcher = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            loop {
+                interval.tick().await;
+                if watcher_done_clone.load(Ordering::Relaxed) {
+                    break;
+                }
+                let elapsed = {
+                    let lr = last_read_clone.read().await;
+                    lr.elapsed()
+                };
+                if elapsed > STALL_TIMEOUT {
+                    let _ = stall_tx.send(()).await;
+                    break;
+                }
+            }
+        });
+
+        let mut downloaded: i64 = 0;
+        let mut stream = response.bytes_stream();
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => {
+                    stop_watcher(&watcher_done, &watcher);
+                    return Err("cancelled".into());
+                }
+                _ = stall_rx.recv() => {
+                    stop_watcher(&watcher_done, &watcher);
+                    return Err("connection stalled".into());
+                }
+                item = stream.next() => {
+                    let bytes = match item {
+                        Some(Ok(bytes)) => bytes,
+                        Some(Err(e)) => {
+                            stop_watcher(&watcher_done, &watcher);
+                            return Err(e.into());
+                        }
+                        None => break,
+                    };
+
+                    {
+                        let mut lr = last_read.write().await;
+                        *lr = Instant::now();
+                    }
+
+                    tokio::select! {
+                        _ = token.cancelled() => {
+                            stop_watcher(&watcher_done, &watcher);
+                            return Err("cancelled".into());
+                        }
+                        _ = limiter.throttle(&config, bytes.len() as u64) => {}
+                    }
+
+                    if let Err(e) = file.write_all(&bytes).await {
+                        stop_watcher(&watcher_done, &watcher);
+                        return Err(e.into());
+                    }
+                    downloaded += bytes.len() as i64;
+                    self.monitor.add_bytes(bytes.len() as i64).await;
+                }
+            }
+        }
+
+        stop_watcher(&watcher_done, &watcher);
+        file.flush().await?;
+
+        if downloaded != file_size {
+            return Err(format!("download incomplete: {}/{} bytes", downloaded, file_size).into());
+        }
+
+        Ok(())
+    }
+
+    fn spawn_chunk_task(
+        &self,
+        join_set: &mut tokio::task::JoinSet<(Arc<ChunkWorker>, Result<(), Box<dyn std::error::Error + Send + Sync>>)>,
+        task: &DownloadTask,
+        worker: &Arc<ChunkWorker>,
+        downloaded_size: Arc<RwLock<i64>>,
+        token: CancellationToken,
+        limiter: Arc<RateLimiter>,
+    ) {
+        let self_clone = self.clone_downloader();
+        let task_clone = task.clone();
+        let start = worker.start_pos;
+        let end_pos = worker.end_pos.clone();
+        let progress = worker.progress.clone();
+        let worker_ref = worker.clone();
+
+        join_set.spawn(async move {
+            let result = self_clone
+                .download_chunk_dynamic(
+                    &task_clone,
+                    start,
+                    end_pos,
+                    progress,
+                    downloaded_size,
+                    token,
+                    limiter,
+                )
+                .await;
+            (worker_ref, result)
+        });
+    }
+
+    fn collect_ranges(existing: &[(i64, i64)], workers: &[Arc<ChunkWorker>], file_size: i64) -> Vec<(i64, i64)> {
+        let mut ranges = existing.to_vec();
+        for w in workers {
+            let p = w.progress.load(Ordering::Relaxed);
+            if p > w.start_pos {
+                let end = (p - 1).min(file_size - 1);
+                if end >= w.start_pos {
+                    ranges.push((w.start_pos, end));
+                }
+            }
+        }
+        merge_ranges(ranges)
     }
 }
 
@@ -436,117 +792,173 @@ impl Default for BaseDownloader {
 #[async_trait::async_trait]
 impl Downloader for HTTPDownloader {
     async fn download(&mut self, task: &DownloadTask) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let file_size = self.get_file_size(&task.url).await?;
+        let config = self.base.config.as_ref().unwrap().clone();
+        let token = config
+            .read()
+            .await
+            .cancel_token
+            .clone()
+            .unwrap_or_else(CancellationToken::new);
+        let (thread_count, chunk_size_mb) = {
+            let cfg = config.read().await;
+            (cfg.thread_count.max(1), cfg.chunk_size_mb.max(1))
+        };
+
+        let file_size = self.get_file_size(task).await?;
 
         self.status = Some(DownloadStatus::new(file_size));
-        
-        // Update global monitor total size
-        if let Some(ref monitor) = self.monitor {
-            monitor.set_total_bytes(file_size);
+        self.monitor.set_total_bytes(file_size);
+
+        let proxy = current_proxy(&config).await;
+        let client = get_client(proxy.as_deref()).await?;
+        let headers = build_request_headers(&config, task, None).await?;
+
+        let supports_range = self.check_range_support(task, &headers, &client).await?;
+        if !supports_range {
+            eprintln!("Server does not support Range for {}, falling back to single connection download", task.url);
+            return self
+                .download_single_stream(task, file_size, headers, client, token, Arc::new(RateLimiter::new()))
+                .await;
         }
 
-        let _file = create_download_file(&task.save_path, Some(file_size)).await?;
-
-        let thread_count = if let Some(ref config) = self.base.config {
-            let cfg = config.read().await;
-            cfg.thread_count
-        } else {
-            num_cpus::get() * 2
+        let resume_state = { config.read().await.resume_state.clone() };
+        let existing_ranges: Vec<(i64, i64)> = {
+            let rs = resume_state.lock().unwrap();
+            rs.get(&task.save_path).cloned().unwrap_or_default()
         };
+        let file_exists = tokio::fs::metadata(&task.save_path).await.is_ok();
+        let existing_ranges = if file_exists { merge_ranges(existing_ranges) } else { Vec::new() };
 
-        let chunk_size = if let Some(ref config) = self.base.config {
-            let cfg = config.read().await;
-            cfg.chunk_size_mb * 1024 * 1024
+        if existing_ranges.is_empty() {
+            let _ = create_download_file(&task.save_path, Some(file_size)).await?;
         } else {
-            10 * 1024 * 1024
-        };
+            // 断点续传：保留已有文件内容，不截断
+            let _ = OpenOptions::new().write(true).open(&task.save_path).await?;
+        }
 
-        let chunks = Self::create_chunks(file_size, chunk_size as i64, thread_count);
+        let chunk_size = (chunk_size_mb * 1024 * 1024) as i64;
+        let chunks = Self::create_chunks_for_gaps(file_size, chunk_size, thread_count, &existing_ranges);
+
+        if chunks.is_empty() {
+            if let Ok(mut rs) = resume_state.lock() {
+                rs.remove(&task.save_path);
+            }
+            return Ok(());
+        }
+
+        let limiter = Arc::new(RateLimiter::new());
         let downloaded_size = Arc::new(RwLock::new(0i64));
-
-        // Create dynamic chunk workers
-        let workers: Vec<Arc<ChunkWorker>> = chunks.iter().map(|c| {
-            Arc::new(ChunkWorker::new(c.start_offset, c.end_offset))
-        }).collect();
-
+        let mut all_workers: Vec<Arc<ChunkWorker>> = Vec::new();
         let mut join_set = tokio::task::JoinSet::new();
-        let mut active_count = 0usize;
 
-        for worker in &workers {
-            let task_clone = task.clone();
-            let downloaded_size_clone = downloaded_size.clone();
-            let self_clone = self.clone_downloader();
-            let start = worker.start_pos;
-            let end_pos = worker.end_pos.clone();
-            let progress = worker.progress.clone();
-
-            join_set.spawn(async move {
-                self_clone.download_chunk_dynamic(
-                    &task_clone, start, end_pos, progress,
-                    downloaded_size_clone, file_size
-                ).await
-            });
-            active_count += 1;
+        for chunk in chunks {
+            let worker = Arc::new(ChunkWorker::new(chunk.start_offset, chunk.end_offset));
+            all_workers.push(worker.clone());
+            self.spawn_chunk_task(&mut join_set, task, &worker, downloaded_size.clone(), token.clone(), limiter.clone());
         }
+        let mut active_count = all_workers.len();
 
-        // Dynamic splitting: when one worker completes, find the largest remaining worker and split it
-        while let Some(result) = join_set.join_next().await {
-            if let Err(e) = result {
-                self.send_error_message(format!("worker error: {:?}", e)).await;
-                if let Some(ref status) = self.status {
-                    status.set_error(format!("worker error: {:?}", e)).await;
+        let mut first_error: Option<Box<dyn std::error::Error + Send + Sync>> = None;
+        let mut cancelled = false;
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => {
+                    cancelled = true;
+                    break;
                 }
-            }
+                res = join_set.join_next() => {
+                    match res {
+                        None => break,
+                        Some(Ok((worker, Ok(())))) => {
+                            active_count = active_count.saturating_sub(1);
+                            // 若 worker 提前结束（响应体短于请求范围），把剩余量清零避免重复切分
+                            let p = worker.progress.load(Ordering::Relaxed);
+                            let e = worker.end_pos.load(Ordering::Relaxed);
+                            if p <= e {
+                                worker.end_pos.store(p - 1, Ordering::Relaxed);
+                            }
 
-            // Try to split from the worker with the most remaining work
-            if active_count < MAX_CONNECTIONS {
-                let mut max_remaining = 0i64;
-                let mut max_worker: Option<&Arc<ChunkWorker>> = None;
+                            if active_count < MAX_CONNECTIONS {
+                                let mut max_remaining = 0i64;
+                                let mut max_worker: Option<&Arc<ChunkWorker>> = None;
+                                for w in &all_workers {
+                                    let remaining = w.remaining();
+                                    if remaining > max_remaining {
+                                        max_remaining = remaining;
+                                        max_worker = Some(w);
+                                    }
+                                }
 
-                for w in &workers {
-                    let remaining = w.remaining();
-                    if remaining > max_remaining {
-                        max_remaining = remaining;
-                        max_worker = Some(w);
+                                if max_remaining > MIN_REASSIGN_SIZE {
+                                    if let Some(w) = max_worker {
+                                        let current_progress = w.progress.load(Ordering::Relaxed);
+                                        let current_end = w.end_pos.load(Ordering::Relaxed);
+                                        let remaining = current_end - current_progress;
+                                        if remaining > MIN_REASSIGN_SIZE {
+                                            let mid = current_progress + remaining / 2;
+                                            w.end_pos.store(mid, Ordering::Relaxed);
+
+                                            let new_worker = Arc::new(ChunkWorker::new(mid + 1, current_end));
+                                            all_workers.push(new_worker.clone());
+                                            self.spawn_chunk_task(&mut join_set, task, &new_worker, downloaded_size.clone(), token.clone(), limiter.clone());
+                                            active_count += 1;
+
+                                            eprintln!("Dynamic split: [{} - {}] split to [{} - {}], active connections: {}",
+                                                current_progress, mid, mid + 1, current_end, active_count);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Some(Ok((_worker, Err(e)))) => {
+                            if token.is_cancelled() || e.to_string() == "cancelled" {
+                                cancelled = true;
+                            } else {
+                                first_error = Some(e);
+                            }
+                            break;
+                        }
+                        Some(Err(e)) => {
+                            if token.is_cancelled() || e.is_cancelled() {
+                                cancelled = true;
+                            } else {
+                                first_error = Some(format!("worker panic: {}", e).into());
+                            }
+                            break;
+                        }
                     }
                 }
-
-                if max_remaining > MIN_REASSIGN_SIZE {
-                    if let Some(w) = max_worker {
-                        let current_progress = w.progress.load(Ordering::Relaxed);
-                        let current_end = w.end_pos.load(Ordering::Relaxed);
-                        let mid = current_progress + (current_end - current_progress) / 2;
-
-                        // Reduce original worker's end
-                        w.end_pos.store(mid, Ordering::Relaxed);
-
-                        // Create new worker for the new range
-                        let new_worker = Arc::new(ChunkWorker::new(mid + 1, current_end));
-                        let task_clone = task.clone();
-                        let downloaded_size_clone = downloaded_size.clone();
-                        let self_clone = self.clone_downloader();
-                        let new_start = mid + 1;
-                        let new_end_pos = new_worker.end_pos.clone();
-                        let new_progress = new_worker.progress.clone();
-
-                        join_set.spawn(async move {
-                            self_clone.download_chunk_dynamic(
-                                &task_clone, new_start, new_end_pos, new_progress,
-                                downloaded_size_clone, file_size
-                            ).await
-                        });
-                        active_count += 1;
-
-                        eprintln!("Dynamic split: [{} - {}] split to [{} - {}], active connections: {}",
-                            current_progress, mid, mid + 1, current_end, active_count);
-                    }
-                }
             }
         }
 
-        let current_size = *downloaded_size.read().await;
-        if current_size != file_size {
-            return Err(format!("download incomplete: {}/{} bytes", current_size, file_size).into());
+        if cancelled || first_error.is_some() {
+            join_set.abort_all();
+            while join_set.join_next().await.is_some() {}
+
+            let merged = Self::collect_ranges(&existing_ranges, &all_workers, file_size);
+            if let Ok(mut rs) = resume_state.lock() {
+                rs.insert(task.save_path.clone(), merged);
+            }
+
+            if cancelled {
+                return Err("cancelled".into());
+            }
+            return Err(first_error.unwrap());
+        }
+
+        let merged = Self::collect_ranges(&existing_ranges, &all_workers, file_size);
+        let covered: i64 = merged.iter().map(|(s, e)| e - s + 1).sum();
+        if covered < file_size {
+            if let Ok(mut rs) = resume_state.lock() {
+                rs.insert(task.save_path.clone(), merged);
+            }
+            return Err(format!("download incomplete: {}/{} bytes", covered, file_size).into());
+        }
+
+        if let Ok(mut rs) = resume_state.lock() {
+            rs.remove(&task.save_path);
         }
 
         Ok(())
@@ -562,19 +974,9 @@ impl Downloader for HTTPDownloader {
 
     async fn get_snapshot(&self) -> Option<Box<dyn std::any::Any>> {
         if let Some(ref status) = self.status {
-            let current_speed = if let Some(ref monitor) = self.monitor {
-                let stats = monitor.get_stats().await;
-                stats.get("current_speed_bps").and_then(|v| v.as_f64()).unwrap_or(0.0)
-            } else {
-                0.0
-            };
-
-            let average_speed = if let Some(ref monitor) = self.monitor {
-                let stats = monitor.get_stats().await;
-                stats.get("average_speed_bps").and_then(|v| v.as_f64()).unwrap_or(0.0)
-            } else {
-                0.0
-            };
+            let stats = self.monitor.get_stats().await;
+            let current_speed = stats.get("current_speed_bps").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let average_speed = stats.get("average_speed_bps").and_then(|v| v.as_f64()).unwrap_or(0.0);
 
             let snapshot = status.snapshot(current_speed, average_speed).await;
             Some(Box::new(snapshot))
@@ -592,9 +994,42 @@ impl HTTPDownloader {
                 running: self.base.running,
                 ..Default::default()
             },
-            client: self.client.clone(),
             monitor: self.monitor.clone(),
             status: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_content_range() {
+        assert_eq!(parse_content_range("bytes 0-0/5242880"), Some((0, 0, Some(5242880))));
+        assert_eq!(parse_content_range("bytes 100-199/*"), Some((100, 199, None)));
+        assert_eq!(parse_content_range("invalid"), None);
+    }
+
+    #[test]
+    fn test_create_chunks_for_gaps_resume() {
+        let done = vec![(0, 1023)];
+        let chunks = HTTPDownloader::create_chunks_for_gaps(2048, 1024, 1, &done);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].start_offset, 1024);
+        assert_eq!(chunks[0].end_offset, 2047);
+    }
+
+    #[test]
+    fn test_create_chunks_zero_threads_no_panic() {
+        let chunks = HTTPDownloader::create_chunks_for_gaps(2048, 1024, 0, &[]);
+        assert!(!chunks.is_empty());
+        assert_eq!(chunks[0].start_offset, 0);
+    }
+
+    #[test]
+    fn test_merge_ranges() {
+        let merged = merge_ranges(vec![(0, 9), (10, 19), (30, 39), (35, 45)]);
+        assert_eq!(merged, vec![(0, 19), (30, 45)]);
     }
 }

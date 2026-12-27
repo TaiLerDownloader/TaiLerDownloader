@@ -19,12 +19,12 @@ use suppaftp::types::FileType;
 /// suppaftp async tokio API has complex generic inference issues, synchronous API is more stable
 pub struct FTPDownloader {
     base: BaseDownloader,
-    monitor: Option<Arc<PerformanceMonitor>>,
+    monitor: Arc<PerformanceMonitor>,
 }
 
 impl FTPDownloader {
     pub async fn new(config: Arc<RwLock<DownloadConfig>>) -> Self {
-        let monitor = super::performance_monitor::get_global_monitor().await;
+        let monitor = { config.read().await.monitor.clone() };
 
         FTPDownloader {
             base: BaseDownloader {
@@ -63,10 +63,18 @@ impl Downloader for FTPDownloader {
         let (addr, path, username, password) = Self::parse_ftp_url(&task.url)?;
         let save_path = task.save_path.clone();
         let monitor = self.monitor.clone();
+        let config = self.base.config.as_ref().unwrap().clone();
+        let token = config
+            .read()
+            .await
+            .cancel_token
+            .clone()
+            .unwrap_or_else(tokio_util::sync::CancellationToken::new);
 
         eprintln!("FTP connecting: {} (user: {})", addr, username);
 
         // Execute synchronous FTP operations in blocking thread
+        let token_for_block = token.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<(i64, f64), String> {
             use suppaftp::FtpStream;
 
@@ -99,6 +107,12 @@ impl Downloader for FTPDownloader {
                 let mut total: i64 = 0;
 
                 loop {
+                    if token_for_block.is_cancelled() {
+                        return Err(suppaftp::FtpError::ConnectionError(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "cancelled",
+                        )));
+                    }
                     let n = reader.read(&mut buf)
                         .map_err(|e| suppaftp::FtpError::ConnectionError(e))?;
                     if n == 0 {
@@ -127,13 +141,15 @@ impl Downloader for FTPDownloader {
             Ok((downloaded, elapsed))
         }).await.map_err(|e| format!("FTP download thread error: {}", e))?;
 
+        if token.is_cancelled() {
+            return Err("cancelled".into());
+        }
+
         match result {
             Ok((downloaded, elapsed)) => {
                 // Update progress monitor
-                if let Some(ref monitor) = monitor {
-                    monitor.set_total_bytes(downloaded);
-                    monitor.add_bytes(downloaded).await;
-                }
+                monitor.set_total_bytes(downloaded);
+                monitor.add_bytes(downloaded).await;
 
                 let speed_mbps = if elapsed > 0.0 {
                     (downloaded as f64 / 1024.0 / 1024.0) / elapsed
@@ -165,7 +181,7 @@ impl Default for FTPDownloader {
     fn default() -> Self {
         FTPDownloader {
             base: BaseDownloader::new(),
-            monitor: None,
+            monitor: Arc::new(PerformanceMonitor::new()),
         }
     }
 }

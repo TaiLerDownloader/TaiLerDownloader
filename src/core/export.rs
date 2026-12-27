@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use tokio::sync::RwLock;
 use super::downloader::{HSDownloader, DownloadTask, DownloadConfig, Event, EventType, UA};
 use super::send_message::send_message;
 use super::license_output::output_license_once;
@@ -12,8 +11,31 @@ lazy_static::lazy_static! {
         .unwrap();
 }
 
-fn get_downloaders() -> &'static Mutex<HashMap<i32, Arc<RwLock<HSDownloader>>>> {
-    static DOWNLOADERS: once_cell::sync::Lazy<Mutex<HashMap<i32, Arc<RwLock<HSDownloader>>>>> =
+/// 获取全局运行时句柄（供 WebSocket/Socket 客户端等后台任务使用）
+pub(crate) fn runtime_handle() -> tokio::runtime::Handle {
+    RUNTIME.handle().clone()
+}
+
+/// 在全局运行时上阻塞执行 future。
+/// 如果当前线程已经处于某个 Tokio 运行时上下文中（例如宿主在 Tokio 线程里调用导出 API），
+/// 则把 future 放到独立线程执行，避免 "Cannot start a runtime from within a runtime" panic。
+pub(crate) fn block_on<F>(future: F) -> F::Output
+where
+    F: std::future::Future + Send,
+    F::Output: Send,
+{
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|scope| match scope.spawn(|| RUNTIME.block_on(future)).join() {
+            Ok(value) => value,
+            Err(payload) => std::panic::resume_unwind(payload),
+        })
+    } else {
+        RUNTIME.block_on(future)
+    }
+}
+
+fn get_downloaders() -> &'static Mutex<HashMap<i32, Arc<HSDownloader>>> {
+    static DOWNLOADERS: once_cell::sync::Lazy<Mutex<HashMap<i32, Arc<HSDownloader>>>> =
         once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
     &DOWNLOADERS
 }
@@ -24,6 +46,63 @@ fn get_downloader_id() -> &'static Mutex<i32> {
     &DOWNLOADER_ID
 }
 
+fn read_c_string(ptr: *const i8) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    let c_str = unsafe { std::ffi::CStr::from_ptr(ptr as *const u8 as *const std::ffi::c_char) };
+    match c_str.to_str() {
+        Ok(s) if !s.is_empty() => Some(s.to_string()),
+        _ => None,
+    }
+}
+
+fn normalize_thread_count(thread_count: i32) -> usize {
+    if thread_count <= 0 {
+        num_cpus::get() * 2
+    } else {
+        thread_count as usize
+    }
+}
+
+fn normalize_chunk_size_mb(chunk_size_mb: i32) -> usize {
+    if chunk_size_mb <= 0 {
+        10
+    } else {
+        chunk_size_mb as usize
+    }
+}
+
+fn spawn_run(downloader: Arc<HSDownloader>, multiple: bool) {
+    RUNTIME.spawn(async move {
+        let result = if multiple {
+            downloader.start_multiple_downloads().await
+        } else {
+            downloader.start_download().await
+        };
+
+        if let Err(e) = result {
+            if !downloader.is_stopped().await {
+                let event = Event {
+                    event_type: EventType::Err,
+                    name: "错误".to_string(),
+                    show_name: String::new(),
+                    id: String::new(),
+                };
+
+                let mut data = HashMap::new();
+                data.insert("Error".to_string(), serde_json::Value::String(e.to_string()));
+
+                let config = downloader.config.clone();
+                let ws_client = downloader.ws_client.clone();
+                let socket_client = downloader.socket_client.clone();
+
+                let _ = send_message(event, data, &config, &ws_client, &socket_client).await;
+            }
+        }
+    });
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn start_download(
     tasks_data: *const i8,
@@ -32,7 +111,7 @@ pub extern "C" fn start_download(
     chunk_size_mb: i32,
     callback: usize,
     use_callback_url: bool,
-    _user_agent: *const i8,
+    user_agent: *const i8,
     remote_callback_url: *const i8,
     use_socket: *const bool,
     is_multiple: *const bool,
@@ -62,15 +141,7 @@ pub extern "C" fn start_download(
         }
     };
 
-    let callback_url = if !remote_callback_url.is_null() {
-        let url_str = unsafe { std::ffi::CStr::from_ptr(remote_callback_url as *const u8 as *const std::ffi::c_char) };
-        match url_str.to_str() {
-            Ok(s) if !s.is_empty() => Some(s.to_string()),
-            _ => None,
-        }
-    } else {
-        None
-    };
+    let callback_url = read_c_string(remote_callback_url);
 
     let use_socket_val = if !use_socket.is_null() {
         Some(unsafe { *use_socket })
@@ -104,25 +175,21 @@ pub extern "C" fn start_download(
         std::collections::HashMap::new()
     };
 
-    let config = DownloadConfig {
+    let ua = read_c_string(user_agent).unwrap_or_else(|| UA.to_string());
+
+    let config = DownloadConfig::new(
         tasks,
-        thread_count: thread_count as usize,
-        chunk_size_mb: chunk_size_mb as usize,
+        normalize_thread_count(thread_count),
+        normalize_chunk_size_mb(chunk_size_mb),
         callback_func,
         use_callback_url,
         callback_url,
-        use_socket: use_socket_val,
-        show_name: String::new(),
-        user_agent: UA.to_string(),
-        max_retries: 3,
-        retry_delay_ms: 1000,
-        max_retry_delay_ms: 30000,
-        speed_limit_bps: 0,
-        proxy_url: None,
-        headers: global_headers,
-    };
+        use_socket_val,
+        ua,
+        global_headers,
+    );
 
-    let downloader = Arc::new(RwLock::new(HSDownloader::new(config)));
+    let downloader = Arc::new(HSDownloader::new(config));
 
     let downloader_id = {
         let mut id = get_downloader_id().lock().unwrap();
@@ -135,32 +202,7 @@ pub extern "C" fn start_download(
         downloaders.insert(downloader_id, downloader.clone());
     }
 
-    let downloader_clone = downloader.clone();
-    RUNTIME.spawn(async move {
-        let result = if is_multiple_val {
-            downloader_clone.read().await.start_multiple_downloads().await
-        } else {
-            downloader_clone.read().await.start_download().await
-        };
-
-        if let Err(e) = result {
-            let event = Event {
-                event_type: EventType::Err,
-                name: "错误".to_string(),
-                show_name: String::new(),
-                id: String::new(),
-            };
-
-            let mut data = HashMap::new();
-            data.insert("Error".to_string(), serde_json::Value::String(e.to_string()));
-
-            let config = downloader_clone.read().await.config.clone();
-            let ws_client = downloader_clone.read().await.ws_client.clone();
-            let socket_client = downloader_clone.read().await.socket_client.clone();
-
-            let _ = send_message(event, data, &config, &ws_client, &socket_client).await;
-        }
-    });
+    spawn_run(downloader, is_multiple_val);
 
     downloader_id
 }
@@ -173,7 +215,7 @@ pub extern "C" fn get_downloader(
     chunk_size_mb: i32,
     callback: usize,
     use_callback_url: bool,
-    _user_agent: *const i8,
+    user_agent: *const i8,
     remote_callback_url: *const i8,
     use_socket: *const bool,
     headers_json: *const i8,
@@ -195,15 +237,7 @@ pub extern "C" fn get_downloader(
         Err(_) => return -1,
     };
 
-    let callback_url = if !remote_callback_url.is_null() {
-        let url_str = unsafe { std::ffi::CStr::from_ptr(remote_callback_url as *const u8 as *const std::ffi::c_char) };
-        match url_str.to_str() {
-            Ok(s) if !s.is_empty() => Some(s.to_string()),
-            _ => None,
-        }
-    } else {
-        None
-    };
+    let callback_url = read_c_string(remote_callback_url);
 
     let use_socket_val = if !use_socket.is_null() {
         Some(unsafe { *use_socket })
@@ -231,25 +265,21 @@ pub extern "C" fn get_downloader(
         std::collections::HashMap::new()
     };
 
-    let config = DownloadConfig {
+    let ua = read_c_string(user_agent).unwrap_or_else(|| UA.to_string());
+
+    let config = DownloadConfig::new(
         tasks,
-        thread_count: thread_count as usize,
-        chunk_size_mb: chunk_size_mb as usize,
+        normalize_thread_count(thread_count),
+        normalize_chunk_size_mb(chunk_size_mb),
         callback_func,
         use_callback_url,
         callback_url,
-        use_socket: use_socket_val,
-        show_name: String::new(),
-        user_agent: UA.to_string(),
-        max_retries: 3,
-        retry_delay_ms: 1000,
-        max_retry_delay_ms: 30000,
-        speed_limit_bps: 0,
-        proxy_url: None,
-        headers: global_headers,
-    };
+        use_socket_val,
+        ua,
+        global_headers,
+    );
 
-    let downloader = Arc::new(RwLock::new(HSDownloader::new(config)));
+    let downloader = Arc::new(HSDownloader::new(config));
 
     let downloader_id = {
         let mut id = get_downloader_id().lock().unwrap();
@@ -275,28 +305,7 @@ pub extern "C" fn start_download_id(id: i32) -> i32 {
 
     match downloader {
         Some(d) => {
-            let d_clone = d.clone();
-            RUNTIME.spawn(async move {
-                let result = d_clone.read().await.start_download().await;
-
-                if let Err(e) = result {
-                    let event = Event {
-                        event_type: EventType::Err,
-                        name: "错误".to_string(),
-                        show_name: String::new(),
-                        id: String::new(),
-                    };
-
-                    let mut data = HashMap::new();
-                    data.insert("Error".to_string(), serde_json::Value::String(e.to_string()));
-
-                    let config = d_clone.read().await.config.clone();
-                    let ws_client = d_clone.read().await.ws_client.clone();
-                    let socket_client = d_clone.read().await.socket_client.clone();
-
-                    let _ = send_message(event, data, &config, &ws_client, &socket_client).await;
-                }
-            });
+            spawn_run(d, false);
             0
         }
         None => -1,
@@ -313,28 +322,7 @@ pub extern "C" fn start_multiple_downloads_id(id: i32) -> i32 {
 
     match downloader {
         Some(d) => {
-            let d_clone = d.clone();
-            RUNTIME.spawn(async move {
-                let result = d_clone.read().await.start_multiple_downloads().await;
-
-                if let Err(e) = result {
-                    let event = Event {
-                        event_type: EventType::Err,
-                        name: "错误".to_string(),
-                        show_name: String::new(),
-                        id: String::new(),
-                    };
-
-                    let mut data = HashMap::new();
-                    data.insert("Error".to_string(), serde_json::Value::String(e.to_string()));
-
-                    let config = d_clone.read().await.config.clone();
-                    let ws_client = d_clone.read().await.ws_client.clone();
-                    let socket_client = d_clone.read().await.socket_client.clone();
-
-                    let _ = send_message(event, data, &config, &ws_client, &socket_client).await;
-                }
-            });
+            spawn_run(d, true);
             0
         }
         None => -1,
@@ -351,8 +339,8 @@ pub extern "C" fn pause_download(id: i32) -> i32 {
 
     match downloader {
         Some(d) => {
-            RUNTIME.block_on(async {
-                d.read().await.pause_download().await;
+            block_on(async {
+                d.pause_download().await;
             });
             0
         }
@@ -373,13 +361,13 @@ pub extern "C" fn resume_download(id: i32) -> i32 {
 
     match downloader {
         Some(d) => {
-            let result = RUNTIME.block_on(async {
-                d.read().await.resume_download().await
-            });
-            match result {
-                Ok(_) => 0,
-                Err(_) => -1,
+            if d.is_running() {
+                return -1;
             }
+            RUNTIME.spawn(async move {
+                let _ = d.resume_download().await;
+            });
+            0
         }
         None => -1,
     }
@@ -395,8 +383,8 @@ pub extern "C" fn stop_download(id: i32) -> i32 {
 
     match downloader {
         Some(d) => {
-            let result = RUNTIME.block_on(async {
-                d.read().await.stop_download().await
+            let result = block_on(async {
+                d.stop_download().await
             });
             match result {
                 Ok(_) => 0,
@@ -420,9 +408,8 @@ pub extern "C" fn set_speed_limit(id: i32, speed_limit_bps: u64) -> i32 {
 
     match downloader {
         Some(d) => {
-            RUNTIME.block_on(async {
-                let cfg = d.write().await;
-                cfg.config.write().await.speed_limit_bps = speed_limit_bps;
+            block_on(async {
+                d.config.write().await.speed_limit_bps = speed_limit_bps;
             });
             0
         }
@@ -440,19 +427,10 @@ pub extern "C" fn set_proxy(id: i32, proxy_url: *const i8) -> i32 {
 
     match downloader {
         Some(d) => {
-            let proxy = if !proxy_url.is_null() {
-                let url_str = unsafe { std::ffi::CStr::from_ptr(proxy_url as *const u8 as *const std::ffi::c_char) };
-                match url_str.to_str() {
-                    Ok(s) if !s.is_empty() => Some(s.to_string()),
-                    _ => None,
-                }
-            } else {
-                None
-            };
+            let proxy = read_c_string(proxy_url);
 
-            RUNTIME.block_on(async {
-                let cfg = d.write().await;
-                cfg.config.write().await.proxy_url = proxy;
+            block_on(async {
+                d.config.write().await.proxy_url = proxy;
             });
             0
         }
@@ -470,9 +448,8 @@ pub extern "C" fn set_retry_config(id: i32, max_retries: u32, retry_delay_ms: u6
 
     match downloader {
         Some(d) => {
-            RUNTIME.block_on(async {
-                let cfg = d.write().await;
-                let mut config = cfg.config.write().await;
+            block_on(async {
+                let mut config = d.config.write().await;
                 config.max_retries = max_retries as usize;
                 config.retry_delay_ms = retry_delay_ms;
                 config.max_retry_delay_ms = max_retry_delay_ms;
@@ -493,8 +470,8 @@ pub extern "C" fn get_performance_stats(id: i32) -> *mut std::ffi::c_char {
 
     match downloader {
         Some(d) => {
-            let stats = RUNTIME.block_on(async {
-                d.read().await.get_snapshot("").await
+            let stats = block_on(async {
+                d.get_snapshot("").await
             });
 
             match stats {

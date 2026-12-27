@@ -569,13 +569,13 @@ class TLDownloader:
         暂停下载。
 
         核心版本 ≥0.5.1：立即取消所有进行中的连接，保留资源，可通过 resume_download() 恢复。
-        核心版本 0.5.0：暂停后无法恢复（下载器已从映射表删除）。
+        暂停会等待进行中的连接完成清理后返回；已完成分块会保留，恢复时按 Range 断点续传。
 
         参数:
             downloader_id: 下载器实例 ID
 
         返回:
-            True 表示成功，False 表示下载器不存在
+            True 表示成功（不存在的 ID 也按幂等成功处理），False 表示失败
         """
         ret = self._dll.pause_download(ctypes.c_int(downloader_id))
         if ret != 0:
@@ -586,13 +586,14 @@ class TLDownloader:
         """
         恢复已暂停的下载（需核心版本 ≥0.5.1）。
 
+        恢复为异步启动：调用立即返回 True，不阻塞等待下载完成。
         注意：无法恢复已通过 stop_download() 停止的下载器。
 
         参数:
             downloader_id: 下载器实例 ID
 
         返回:
-            True 表示成功，False 表示下载器不存在或版本不支持
+            True 表示已提交恢复，False 表示下载器不存在或正在运行
         """
         ret = self._dll.resume_download(ctypes.c_int(downloader_id))
         if ret != 0:
@@ -602,12 +603,13 @@ class TLDownloader:
     def stop_download(self, downloader_id: int) -> bool:
         """
         停止下载并清理所有资源（下载器实例将被销毁，无法恢复）。
+        调用会立即取消进行中的连接并等待清理完成；stop 返回后不再投递该下载器的回调事件。
 
         参数:
             downloader_id: 下载器实例 ID
 
         返回:
-            True 表示成功，False 表示下载器不存在
+            True 表示成功（不存在的 ID 也按幂等成功处理），False 表示失败
         """
         ret = self._dll.stop_download(ctypes.c_int(downloader_id))
         if ret != 0:

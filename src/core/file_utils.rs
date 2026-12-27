@@ -16,13 +16,6 @@ pub async fn create_download_file(
                 "Insufficient storage or file exceeds FAT32 4GB limit. Please ensure target path is on NTFS/exFAT partition with enough space"
             ).into());
         }
-
-        if let Err(e) = file.set_len(size as u64).await {
-            if e.kind() == std::io::ErrorKind::StorageFull {
-                return Err("Insufficient disk space".into());
-            }
-            eprintln!("Warning: Failed to pre-allocate file space ({}), will continue downloading", e);
-        }
     }
 
     Ok(file)
@@ -40,13 +33,6 @@ pub fn create_download_file_sync(
             return Err(format!(
                 "Insufficient storage or file exceeds FAT32 4GB limit. Please ensure target path is on NTFS/exFAT partition with enough space"
             ));
-        }
-
-        if let Err(e) = file.set_len(size as u64) {
-            if e.kind() == std::io::ErrorKind::StorageFull {
-                return Err("Insufficient disk space".to_string());
-            }
-            eprintln!("Warning: Failed to pre-allocate file space ({}), will continue downloading", e);
         }
     }
 

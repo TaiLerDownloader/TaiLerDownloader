@@ -5,9 +5,6 @@ version = "0.1.0-dev.7"
 edition = "2024"
 license = "GNU Affero General Public License v3.0"
 
-[unstable]
-edition-2024 = true
-
 [lints.rust]
 non_snake_case = "allow"
 
@@ -31,6 +28,9 @@ url = { version = "2", default-features = false }
 lazy_static = "1.5.0"
 bytes = { version = "1.12.0", default-features = false }
 http = { version = "1.4.2", default-features = false }
+md5 = "0.8"
+sha2 = "0.11"
+hex = "0.4"
 
 [dependencies.suppaftp]
 version = "10.0.0"
@@ -70,7 +70,7 @@ optional = true
 [dependencies.quinn]
 version = "0.11"
 default-features = false
-features = ["rustls"]
+features = ["rustls", "runtime-tokio"]
 optional = true
 
 [dependencies.rustls]

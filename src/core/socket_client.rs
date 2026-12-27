@@ -1,15 +1,20 @@
 #![cfg(feature = "socket")]
 
 use std::collections::HashMap;
-use std::io::Write;
-use std::net::TcpStream;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use super::downloader::{Event, EventType};
 
 const SOCKET_SEND_QUEUE_SIZE: usize = 1024;
+
+fn spawn_handle() -> tokio::runtime::Handle {
+    tokio::runtime::Handle::try_current()
+        .unwrap_or_else(|_| super::export::runtime_handle())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProgressMessageS {
@@ -21,86 +26,116 @@ pub struct ProgressMessageS {
 
 pub struct SocketClient {
     address: String,
-    connection: Arc<tokio::sync::Mutex<Option<TcpStream>>>,
-    connected: Arc<tokio::sync::Mutex<bool>>,
+    connection: Arc<tokio::sync::Mutex<Option<tokio::net::TcpStream>>>,
+    connected: Arc<AtomicBool>,
     send_queue: tokio::sync::broadcast::Sender<Vec<u8>>,
-    done: Arc<tokio::sync::Mutex<bool>>,
-    close_once: Arc<tokio::sync::Mutex<bool>>,
+    done: Arc<AtomicBool>,
+    close_once: Arc<AtomicBool>,
 }
 
 impl SocketClient {
     pub fn new(address: String) -> Self {
-        if address.is_empty() {
-            return SocketClient {
-                address,
-                connection: Arc::new(Mutex::new(None)),
-                connected: Arc::new(Mutex::new(false)),
-                send_queue: tokio::sync::broadcast::channel(SOCKET_SEND_QUEUE_SIZE).0,
-                done: Arc::new(Mutex::new(false)),
-                close_once: Arc::new(Mutex::new(false)),
-            };
-        }
-
         let client = SocketClient {
-            address: address.clone(),
+            address,
             connection: Arc::new(Mutex::new(None)),
-            connected: Arc::new(Mutex::new(false)),
+            connected: Arc::new(AtomicBool::new(false)),
             send_queue: tokio::sync::broadcast::channel(SOCKET_SEND_QUEUE_SIZE).0,
-            done: Arc::new(Mutex::new(false)),
-            close_once: Arc::new(Mutex::new(false)),
+            done: Arc::new(AtomicBool::new(false)),
+            close_once: Arc::new(AtomicBool::new(false)),
         };
 
-        client.connect();
-        client.start_write_loop();
+        if !client.address.is_empty() {
+            let handle = spawn_handle();
+            let connect_client = client.clone();
+            handle.spawn(async move {
+                connect_client.connect().await;
+            });
+            client.start_write_loop(&handle);
+        }
 
         client
     }
 
-    fn connect(&self) {
+    /// 解析 socket 目标地址，兼容 `host:port` 与 `http(s)://host:port/path` 形式
+    fn parse_address(raw: &str) -> Option<String> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        if raw.contains("://") {
+            let url = url::Url::parse(raw).ok()?;
+            let host = url.host_str()?;
+            let default_port = match url.scheme() {
+                "https" | "wss" => 443,
+                _ => 80,
+            };
+            let port = url.port().unwrap_or(default_port);
+            return Some(format!("{}:{}", host, port));
+        }
+        if raw.parse::<std::net::SocketAddr>().is_ok() || raw.rsplit_once(':').is_some() {
+            Some(raw.to_string())
+        } else {
+            None
+        }
+    }
+
+    async fn connect(&self) {
         if self.address.is_empty() {
             return;
         }
 
-        match TcpStream::connect_timeout(&self.address.parse().unwrap(), Duration::from_secs(10)) {
-            Ok(conn) => {
-                let mut connection = self.connection.blocking_lock();
-                *connection = Some(conn);
+        let Some(addr) = Self::parse_address(&self.address) else {
+            eprintln!("Socket连接失败: 无效地址 {}", self.address);
+            return;
+        };
 
-                let mut connected = self.connected.blocking_lock();
-                *connected = true;
+        match tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect(&addr)).await {
+            Ok(Ok(conn)) => {
+                let mut connection = self.connection.lock().await;
+                *connection = Some(conn);
+                self.connected.store(true, Ordering::SeqCst);
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 eprintln!("Socket connection failed: {:?}", e);
+            }
+            Err(_) => {
+                eprintln!("Socket connection timed out: {}", addr);
             }
         }
     }
 
-    fn start_write_loop(&self) {
+    fn start_write_loop(&self, handle: &tokio::runtime::Handle) {
         let send_queue = self.send_queue.clone();
         let connection = self.connection.clone();
         let connected = self.connected.clone();
         let done = self.done.clone();
 
-        tokio::spawn(async move {
+        handle.spawn(async move {
             let mut receiver = send_queue.subscribe();
 
             loop {
+                if done.load(Ordering::SeqCst) {
+                    break;
+                }
                 tokio::select! {
-                    _ = async {
-                        let d = done.lock().await;
-                        *d
-                    } => {
-                        break;
+                    _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                        if done.load(Ordering::SeqCst) {
+                            break;
+                        }
                     }
                     result = receiver.recv() => {
                         match result {
                             Ok(payload) => {
+                                if done.load(Ordering::SeqCst) {
+                                    break;
+                                }
                                 if let Err(e) = Self::write_raw(&connection, &connected, payload).await {
                                     eprintln!("Write failed: {:?}", e);
                                     break;
                                 }
                             }
-                            Err(_) => break,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
                     }
                 }
@@ -109,38 +144,30 @@ impl SocketClient {
     }
 
     async fn write_raw(
-        connection: &Arc<Mutex<Option<TcpStream>>>,
-        connected: &Arc<Mutex<bool>>,
+        connection: &Arc<Mutex<Option<tokio::net::TcpStream>>>,
+        connected: &Arc<AtomicBool>,
         payload: Vec<u8>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let conn_guard = connection.lock().await;
-        let mut conn = conn_guard.as_ref().ok_or("socket not connected")?.try_clone()?;
-        drop(conn_guard);
-
-        let conn_connected = connected.lock().await;
-        if !*conn_connected {
+        if !connected.load(Ordering::SeqCst) {
             return Err("socket not connected".into());
         }
-        drop(conn_connected);
+        let mut conn_guard = connection.lock().await;
+        let conn = conn_guard.as_mut().ok_or("socket not connected")?;
 
-        conn.set_write_timeout(Some(Duration::from_secs(3)))?;
-        conn.write_all(&payload)?;
+        tokio::time::timeout(Duration::from_secs(3), conn.write_all(&payload))
+            .await
+            .map_err(|_| "socket write timeout")??;
 
         Ok(())
     }
 
     pub async fn send_message(&self, event: Event, data: HashMap<String, serde_json::Value>) {
-        let done = self.done.lock().await;
-        if *done {
+        if self.done.load(Ordering::SeqCst) {
             return;
         }
-        drop(done);
-
-        let connected = self.connected.lock().await;
-        if !*connected {
+        if !self.connected.load(Ordering::SeqCst) {
             return;
         }
-        drop(connected);
 
         let data_bytes = match serde_json::to_string(&data) {
             Ok(bytes) => bytes,
@@ -170,34 +197,27 @@ impl SocketClient {
             return;
         }
 
-        match self.send_queue.send(json_data) {
-            Ok(_) => {}
-            Err(_) => {
-                eprintln!("Socket send queue blocked, dropping non-progress message");
-            }
+        if self.send_queue.send(json_data).is_err() {
+            eprintln!("Socket send queue blocked, dropping non-progress message");
         }
     }
 
     pub fn close(&self) {
-        let mut close_once = self.close_once.blocking_lock();
-        if *close_once {
+        if self.close_once.swap(true, Ordering::SeqCst) {
             return;
         }
-        *close_once = true;
-        drop(close_once);
+        self.done.store(true, Ordering::SeqCst);
+        self.connected.store(false, Ordering::SeqCst);
 
-        let mut done = self.done.blocking_lock();
-        *done = true;
-        drop(done);
-
-        let mut connection = self.connection.blocking_lock();
-        if let Some(conn) = connection.take() {
-            let _ = conn.shutdown(std::net::Shutdown::Both);
-        }
-        drop(connection);
-
-        let mut connected = self.connected.blocking_lock();
-        *connected = false;
+        let connection = self.connection.clone();
+        let handle = spawn_handle();
+        handle.spawn(async move {
+            let mut guard = connection.lock().await;
+            if let Some(conn) = guard.take() {
+                let mut conn = conn;
+                let _ = conn.shutdown().await;
+            }
+        });
     }
 }
 

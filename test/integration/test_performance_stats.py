@@ -24,9 +24,8 @@ class TestPerformanceStats:
 
         stats = dl.get_performance_stats(dl_id)
         assert isinstance(stats, dict)
-
-        if "total_bytes" in stats:
-            assert stats["total_bytes"] >= 0, "total_bytes 应为非负数"
+        assert "total_bytes" in stats, f"stats 应包含 total_bytes: {stats}"
+        assert 0 <= stats["total_bytes"] <= 1024 * 1024, f"当前下载器统计不应超过文件大小: {stats}"
 
         dl.stop_download(dl_id)
 
