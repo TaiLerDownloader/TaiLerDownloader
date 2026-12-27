@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
 import pytest
 
@@ -141,8 +142,9 @@ class TestProtocolDispatchInvalid:
 
 @pytest.mark.integration
 class TestProtocolStartDownload:
-    """测试各协议启动下载（不要求服务器可达，只验证启动不崩溃）。"""
+    """测试各协议启动下载（不要求服务器可达，只验证启动、错误上报与停止清理）。"""
 
+    @pytest.mark.network
     @pytest.mark.parametrize("name,url,save", [
         ("http", "http://127.0.0.1:1/file.bin", "./dl_http.bin"),
         ("ftp", "ftp://127.0.0.1:1/file.bin", "./dl_ftp.bin"),
@@ -150,13 +152,36 @@ class TestProtocolStartDownload:
         ("magnet", "magnet:?xt=urn:btih:AA&dn=test", "./dl_magnet.bin"),
         ("ed2k", "ed2k://|file|t.iso|1|A1B2C3D4E5F6G7H8A1B2C3D4E5F6G7H8|/", "./dl_ed2k.bin"),
     ])
-    def test_start_download_no_server(self, name, url, save, tld_instance):
+    def test_start_download_no_server(self, name, url, save, tld_instance, tmp_download_dir):
+        events: list[str] = []
+
+        def callback(event, msg):
+            events.append(event.get("Type", ""))
+
+        save_path = str(tmp_download_dir / Path(save).name)
         dl = tld_instance._dl
-        dl_id = dl.start_download(
+        dl_id = dl.get_downloader(
             urls=[url],
-            save_paths=[save],
+            save_paths=[save_path],
             thread_count=2,
+            callback=callback,
         )
-        assert dl_id > 0, f"{name}: start_download 应返回正数 ID"
-        time.sleep(2)
-        dl.stop_download(dl_id)
+        assert dl_id > 0, f"{name}: get_downloader 应返回正数 ID"
+        dl.set_retry_config(dl_id, max_retries=0)
+        assert dl.start_download_by_id(dl_id)
+
+        deadline = time.time() + 10
+        while time.time() < deadline and "start" not in events:
+            time.sleep(0.1)
+        assert "start" in events, f"{name}: 应发送 start 事件"
+
+        if name != "magnet":
+            deadline = time.time() + 10
+            while time.time() < deadline and not any(t in events for t in ("err", "endOne")):
+                time.sleep(0.1)
+            assert any(t in events for t in ("err", "endOne")), f"{name}: 应产生终态事件: {events}"
+
+        assert dl.stop_download(dl_id), f"{name}: stop_download 应成功"
+        count_after_stop = len(events)
+        time.sleep(0.5)
+        assert len(events) == count_after_stop, f"{name}: stop 后不应再收到回调事件: {events[count_after_stop:]}"

@@ -28,6 +28,9 @@ url = { version = "2.5.9", default-features = false }
 lazy_static = "1.5.1"
 bytes = { version = "1.12.2", default-features = false }
 http = { version = "1.6.0", default-features = false }
+md5 = "0.8"
+sha2 = "0.11"
+hex = "0.4"
 
 [patch.crates-io]
 librqbit-dualstack-sockets = { git = "https://github.com/zerx-lab/librqbit-dualstack-sockets", branch = "fix/apple-bind-device" }
@@ -70,7 +73,7 @@ optional = true
 [dependencies.quinn]
 version = "0.11.12"
 default-features = false
-features = ["rustls-aws-lc-rs"]
+features = ["rustls-aws-lc-rs", "runtime-tokio"]
 optional = true
 
 [dependencies.rustls]

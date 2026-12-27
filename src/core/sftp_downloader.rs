@@ -14,12 +14,12 @@ use super::file_utils::create_download_file;
 
 pub struct SFTPDownloader {
     base: BaseDownloader,
-    monitor: Option<Arc<PerformanceMonitor>>,
+    monitor: Arc<PerformanceMonitor>,
 }
 
 impl SFTPDownloader {
     pub async fn new(config: Arc<RwLock<DownloadConfig>>) -> Self {
-        let monitor = super::performance_monitor::get_global_monitor().await;
+        let monitor = { config.read().await.monitor.clone() };
 
         SFTPDownloader {
             base: BaseDownloader {
@@ -134,6 +134,13 @@ impl Downloader for SFTPDownloader {
         let (host, port, remote_path, username, password) = Self::parse_sftp_url(&task.url)?;
         let save_path = task.save_path.clone();
         let monitor = self.monitor.clone();
+        let config_ref = self.base.config.as_ref().unwrap().clone();
+        let token = config_ref
+            .read()
+            .await
+            .cancel_token
+            .clone()
+            .unwrap_or_else(tokio_util::sync::CancellationToken::new);
 
         eprintln!("SFTP connecting: {}@{}:{}", username, host, port);
 
@@ -183,6 +190,9 @@ impl Downloader for SFTPDownloader {
 
         let mut buf = vec![0u8; 64 * 1024];
         loop {
+            if token.is_cancelled() {
+                return Err("cancelled".into());
+            }
             let n = remote_file.read(&mut buf).await.map_err(|e| e.to_string())?;
             if n == 0 { break; }
             local_file.write_all(&buf[..n]).await.map_err(|e| e.to_string())?;
@@ -196,10 +206,8 @@ impl Downloader for SFTPDownloader {
             return Err(format!("Incomplete: {}/{}", downloaded, file_size).into());
         }
 
-        if let Some(ref m) = monitor {
-            m.set_total_bytes(downloaded);
-            m.add_bytes(downloaded).await;
-        }
+        monitor.set_total_bytes(downloaded);
+        monitor.add_bytes(downloaded).await;
 
         eprintln!("Done: {:.2}MB {:.1}s", downloaded as f64 / 1048576.0, elapsed);
 
@@ -218,6 +226,6 @@ impl Downloader for SFTPDownloader {
 
 impl Default for SFTPDownloader {
     fn default() -> Self {
-        SFTPDownloader { base: BaseDownloader::new(), monitor: None }
+        SFTPDownloader { base: BaseDownloader::new(), monitor: Arc::new(PerformanceMonitor::new()) }
     }
 }

@@ -19,20 +19,23 @@ class Protocol(Enum):
 
 
 def detect_scheme(url: str) -> Protocol:
-    """镜像 Rust get_downloader::detect_scheme 的逻辑。"""
+    """镜像 Rust get_downloader::detect_scheme 的逻辑（后缀优先于 scheme）。"""
     lower = url.lower()
+    path = lower.split("?")[0]
+    if path.endswith(".metalink") or path.endswith(".meta4"):
+        return Protocol.Metalink
+    if path.endswith(".torrent"):
+        return Protocol.BitTorrent
     if lower.startswith("http://") or lower.startswith("https://"):
         return Protocol.Http
     if lower.startswith("ftp://") or lower.startswith("ftps://"):
         return Protocol.Ftp
     if lower.startswith("sftp://"):
         return Protocol.Sftp
-    if lower.startswith("magnet:") or lower.endswith(".torrent"):
+    if lower.startswith("magnet:"):
         return Protocol.BitTorrent
     if lower.startswith("ed2k://"):
         return Protocol.Ed2k
-    if lower.endswith(".metalink") or lower.endswith(".meta4"):
-        return Protocol.Metalink
     return Protocol.Unknown
 
 
@@ -65,14 +68,14 @@ class TestProtocolRouting:
         assert detect_scheme("magnet:?xt=urn:btih:ABC123&dn=test") == Protocol.BitTorrent
 
     def test_torrent_file(self):
-        # Rust 中 http/https 优先级高于 .torrent 后缀检测
-        assert detect_scheme("https://example.com/ubuntu.torrent") == Protocol.Http
+        # Rust 中 .torrent 后缀优先于 http/https scheme
+        assert detect_scheme("https://example.com/ubuntu.torrent") == Protocol.BitTorrent
 
     def test_torrent_file_with_query(self):
-        assert detect_scheme("https://example.com/file.torrent?ref=1") == Protocol.Http
+        assert detect_scheme("https://example.com/file.torrent?ref=1") == Protocol.BitTorrent
 
     def test_torrent_http(self):
-        assert detect_scheme("http://example.com/file.torrent") == Protocol.Http
+        assert detect_scheme("http://example.com/file.torrent") == Protocol.BitTorrent
 
     def test_torrent_unknown_scheme(self):
         assert detect_scheme("unknown://example.com/file.torrent") == Protocol.BitTorrent
@@ -81,14 +84,14 @@ class TestProtocolRouting:
         assert detect_scheme("ed2k://|file|test.iso|1073741824|HASH|/") == Protocol.Ed2k
 
     def test_metalink(self):
-        # Rust 中 http/https 优先级高于 .metalink 后缀检测
-        assert detect_scheme("https://example.com/arch.metalink") == Protocol.Http
+        # Rust 中 .metalink/.meta4 后缀优先于 http/https scheme
+        assert detect_scheme("https://example.com/arch.metalink") == Protocol.Metalink
 
     def test_meta4(self):
-        assert detect_scheme("https://example.com/arch.meta4") == Protocol.Http
+        assert detect_scheme("https://example.com/arch.meta4") == Protocol.Metalink
 
     def test_metalink_http(self):
-        assert detect_scheme("http://mirror.example.com/file.metalink") == Protocol.Http
+        assert detect_scheme("http://mirror.example.com/file.metalink") == Protocol.Metalink
 
     def test_metalink_unknown_scheme(self):
         assert detect_scheme("unknown://example.com/file.metalink") == Protocol.Metalink
@@ -140,14 +143,14 @@ class TestProtocolRouting:
             "custom-proto+scheme://very.long.domain.name/path/to/file?v=1&x=2"
         ) == Protocol.Unknown
 
-    # ── 优先级测试：scheme 匹配优先于后缀匹配 ──
+    # ── 优先级测试：后缀匹配优先于 scheme 匹配 ──
 
-    def test_priority_http_over_torrent(self):
-        """http/https scheme 优先级高于 .torrent 后缀。"""
-        assert detect_scheme("http://example.com/file.torrent") == Protocol.Http
-        assert detect_scheme("https://example.com/file.torrent") == Protocol.Http
+    def test_priority_torrent_over_http(self):
+        """.torrent 后缀优先级高于 http/https scheme。"""
+        assert detect_scheme("http://example.com/file.torrent") == Protocol.BitTorrent
+        assert detect_scheme("https://example.com/file.torrent") == Protocol.BitTorrent
 
-    def test_priority_http_over_metalink(self):
-        """http/https scheme 优先级高于 .metalink 后缀。"""
-        assert detect_scheme("http://example.com/file.metalink") == Protocol.Http
-        assert detect_scheme("https://example.com/file.meta4") == Protocol.Http
+    def test_priority_metalink_over_http(self):
+        """.metalink/.meta4 后缀优先级高于 http/https scheme。"""
+        assert detect_scheme("http://example.com/file.metalink") == Protocol.Metalink
+        assert detect_scheme("https://example.com/file.meta4") == Protocol.Metalink

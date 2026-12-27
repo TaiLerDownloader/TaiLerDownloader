@@ -16,12 +16,12 @@ use super::file_utils::create_download_file;
 // Can fallback to HTTPDownloader on failure
 pub struct HTTP3Downloader {
     base: BaseDownloader,
-    monitor: Option<Arc<PerformanceMonitor>>,
+    monitor: Arc<PerformanceMonitor>,
 }
 
 impl HTTP3Downloader {
     pub async fn new(config: Arc<RwLock<DownloadConfig>>) -> Self {
-        let monitor = super::performance_monitor::get_global_monitor().await;
+        let monitor = { config.read().await.monitor.clone() };
         HTTP3Downloader {
             base: BaseDownloader {
                 config: Some(config),
@@ -40,7 +40,8 @@ impl HTTP3Downloader {
         let provider = Arc::new(aws_lc_rs::default_provider());
 
         let tls_config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()?
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("TLS protocol versions failed: {}", e))?
             .with_root_certificates(root_store)
             .with_no_client_auth();
 
@@ -63,12 +64,20 @@ impl HTTP3Downloader {
         endpoint.set_default_client_config(quic_client_config);
         Ok(endpoint)
     }
-}
 
-#[async_trait::async_trait]
-impl Downloader for HTTP3Downloader {
-    async fn download(&mut self, task: &DownloadTask) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    async fn download_h3(&mut self, task: &DownloadTask) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let url_str = &task.url;
+        let config = self.base.config.as_ref().unwrap().clone();
+        let token = config
+            .read()
+            .await
+            .cancel_token
+            .clone()
+            .unwrap_or_else(tokio_util::sync::CancellationToken::new);
+        let (user_agent, global_headers) = {
+            let cfg = config.read().await;
+            (cfg.user_agent.clone(), cfg.headers.clone())
+        };
 
         // Parse URL
         let url = url::Url::parse(url_str)
@@ -101,8 +110,16 @@ impl Downloader for HTTP3Downloader {
         let connecting = endpoint.connect(server_addr, &host)
             .map_err(|e| format!("Failed to initiate QUIC connection: {}", e))?;
 
-        let quic_conn = connecting.await
-            .map_err(|e| format!("QUIC handshake failed: {}", e))?;
+        let quic_conn = tokio::select! {
+            _ = token.cancelled() => return Err("cancelled".into()),
+            res = tokio::time::timeout(std::time::Duration::from_secs(4), connecting) => {
+                match res {
+                    Ok(Ok(conn)) => conn,
+                    Ok(Err(e)) => return Err(format!("QUIC handshake failed: {}", e).into()),
+                    Err(_) => return Err("QUIC handshake timeout".into()),
+                }
+            }
+        };
 
         eprintln!("HTTP/3 QUIC handshake successful ({})", server_addr);
 
@@ -117,12 +134,21 @@ impl Downloader for HTTP3Downloader {
         });
 
         // Build HTTP/3 GET request
-        let request = http::Request::builder()
+        let ua = if user_agent.trim().is_empty() {
+            "TTHSDNext/1.0 (HTTP/3)".to_string()
+        } else {
+            user_agent
+        };
+        let mut request_builder = http::Request::builder()
             .method(http::Method::GET)
             .uri(url_str.as_str())
             .header("host", &host)
-            .header("user-agent", "TTHSDNext/1.0 (HTTP/3)")
-            .header("accept", "*/*")
+            .header("user-agent", ua)
+            .header("accept", "*/*");
+        for (key, value) in global_headers.iter().chain(task.headers.iter()) {
+            request_builder = request_builder.header(key.as_str(), value.as_str());
+        }
+        let request = request_builder
             .body(())
             .map_err(|e| format!("Failed to build HTTP/3 request: {}", e))?;
 
@@ -151,9 +177,7 @@ impl Downloader for HTTP3Downloader {
             .unwrap_or(0);
 
         if total > 0 {
-            if let Some(ref monitor) = self.monitor {
-                monitor.set_total_bytes(total);
-            }
+            self.monitor.set_total_bytes(total);
         }
 
         // Create output file
@@ -161,32 +185,57 @@ impl Downloader for HTTP3Downloader {
 
         // Stream response body
         let mut downloaded: i64 = 0;
-        // use tokio::io::AsyncWriteExt;
 
         loop {
-            match stream.recv_data().await {
-                Ok(Some(mut data)) => {
-                    // data implements bytes::Buf
-                    use tokio::io::AsyncWriteExt;
-                    while data.has_remaining() {
-                        let chunk_len = data.remaining().min(65536);
-                        let chunk = data.chunk()[..chunk_len].to_vec();
-                        file.write_all(&chunk).await
-                            .map_err(|e| format!("Failed to write file: {}", e))?;
-                        data.advance(chunk_len);
-                        downloaded += chunk_len as i64;
-                        if let Some(ref monitor) = self.monitor {
-                            monitor.add_bytes(chunk_len as i64).await;
-                        }
-                    }
+            let data = tokio::select! {
+                _ = token.cancelled() => return Err("cancelled".into()),
+                res = stream.recv_data() => match res {
+                    Ok(Some(data)) => data,
+                    Ok(None) => break,
+                    Err(e) => return Err(format!("HTTP/3 data read error: {}", e).into()),
                 }
-                Ok(None) => break, // Response body ended
-                Err(e) => return Err(format!("HTTP/3 data read error: {}", e).into()),
+            };
+
+            use tokio::io::AsyncWriteExt;
+            let mut data = data;
+            while data.has_remaining() {
+                let chunk_len = data.remaining().min(65536);
+                let chunk = data.chunk()[..chunk_len].to_vec();
+                file.write_all(&chunk).await
+                    .map_err(|e| format!("Failed to write file: {}", e))?;
+                data.advance(chunk_len);
+                downloaded += chunk_len as i64;
+                self.monitor.add_bytes(chunk_len as i64).await;
             }
         }
 
         eprintln!("HTTP/3 download complete: {:.2} MB", downloaded as f64 / 1024.0 / 1024.0);
         Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl Downloader for HTTP3Downloader {
+    async fn download(&mut self, task: &DownloadTask) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let config = self.base.config.as_ref().unwrap().clone();
+        let token = config
+            .read()
+            .await
+            .cancel_token
+            .clone()
+            .unwrap_or_else(tokio_util::sync::CancellationToken::new);
+
+        match self.download_h3(task).await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if e.to_string() == "cancelled" || token.is_cancelled() {
+                    return Err(e);
+                }
+                eprintln!("HTTP/3 download failed ({}), falling back to HTTP", e);
+                let mut http = super::http_downloader::HTTPDownloader::new(config).await;
+                http.download(task).await
+            }
+        }
     }
 
     fn get_type(&self) -> String {
@@ -206,7 +255,19 @@ impl Default for HTTP3Downloader {
     fn default() -> Self {
         HTTP3Downloader {
             base: BaseDownloader::new(),
-            monitor: None,
+            monitor: Arc::new(PerformanceMonitor::new()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_build_quic_endpoint_succeeds_in_runtime() {
+        let endpoint = HTTP3Downloader::build_quic_endpoint()
+            .expect("QUIC endpoint should be created inside a Tokio runtime");
+        drop(endpoint);
     }
 }

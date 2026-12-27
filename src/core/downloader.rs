@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "websocket")]
@@ -7,7 +8,7 @@ use super::websocket_client::WebSocketClient;
 #[cfg(feature = "socket")]
 use super::socket_client::SocketClient;
 use super::send_message::send_message;
-use super::performance_monitor::get_global_monitor;
+use super::performance_monitor::PerformanceMonitor;
 
 pub const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -22,6 +23,8 @@ pub struct DownloadTask {
 }
 
 pub type ProgressCallback = extern "C" fn(*const std::ffi::c_char, *const std::ffi::c_char);
+
+pub type ResumeState = Arc<std::sync::Mutex<HashMap<String, Vec<(i64, i64)>>>>;
 
 #[derive(Debug, Clone)]
 pub struct DownloadConfig {
@@ -40,6 +43,81 @@ pub struct DownloadConfig {
     pub speed_limit_bps: u64,
     pub proxy_url: Option<String>,
     pub headers: std::collections::HashMap<String, String>,
+    /// 每个下载器独立维护的性能统计监控器
+    pub monitor: Arc<PerformanceMonitor>,
+    /// stop 后置为 true，用于抑制后续所有回调事件
+    pub stopped: Arc<AtomicBool>,
+    /// 暂停/中断后的已完成字节区间，按 save_path 记录，用于 Range 断点续传
+    pub resume_state: ResumeState,
+    /// 当前下载运行使用的取消令牌（供各协议下载器读取）
+    pub cancel_token: Option<tokio_util::sync::CancellationToken>,
+}
+
+impl DownloadConfig {
+    pub fn new(
+        tasks: Vec<DownloadTask>,
+        thread_count: usize,
+        chunk_size_mb: usize,
+        callback_func: Option<ProgressCallback>,
+        use_callback_url: bool,
+        callback_url: Option<String>,
+        use_socket: Option<bool>,
+        user_agent: String,
+        headers: std::collections::HashMap<String, String>,
+    ) -> Self {
+        DownloadConfig {
+            tasks,
+            thread_count: if thread_count == 0 { num_cpus::get() * 2 } else { thread_count },
+            chunk_size_mb: if chunk_size_mb == 0 { 10 } else { chunk_size_mb },
+            callback_func,
+            use_callback_url,
+            callback_url,
+            use_socket,
+            show_name: String::new(),
+            user_agent,
+            max_retries: 3,
+            retry_delay_ms: 1000,
+            max_retry_delay_ms: 30000,
+            speed_limit_bps: 0,
+            proxy_url: None,
+            headers,
+            monitor: Arc::new(PerformanceMonitor::new()),
+            stopped: Arc::new(AtomicBool::new(false)),
+            resume_state: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            cancel_token: None,
+        }
+    }
+}
+
+/// 令牌桶式限速器（同一轮下载的所有分片共享，读取配置中的实时 speed_limit_bps）
+pub struct RateLimiter {
+    next: tokio::sync::Mutex<tokio::time::Instant>,
+}
+
+impl RateLimiter {
+    pub fn new() -> Self {
+        RateLimiter { next: tokio::sync::Mutex::new(tokio::time::Instant::now()) }
+    }
+
+    pub async fn throttle(&self, config: &Arc<RwLock<DownloadConfig>>, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let limit = { config.read().await.speed_limit_bps };
+        if limit == 0 {
+            return;
+        }
+        let wait_until = {
+            let mut next = self.next.lock().await;
+            let now = tokio::time::Instant::now();
+            let start = (*next).max(now);
+            let duration = std::time::Duration::from_secs_f64(bytes as f64 / limit as f64);
+            let wait_until = start + duration;
+            *next = wait_until;
+            wait_until
+        };
+        tokio::time::sleep_until(wait_until).await;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -97,6 +175,12 @@ pub struct HSDownloader {
     pub socket_client: Option<Arc<tokio::sync::Mutex<()>>>,
     pub cancel_token: Arc<tokio::sync::Mutex<Option<tokio_util::sync::CancellationToken>>>,
     pub current_task_index: Arc<tokio::sync::Mutex<usize>>,
+    pub running: Arc<AtomicBool>,
+    pub run_notify: Arc<tokio::sync::Notify>,
+    pub started_tasks: Arc<tokio::sync::Mutex<std::collections::HashSet<usize>>>,
+    pub completed_tasks: Arc<tokio::sync::Mutex<std::collections::HashSet<usize>>>,
+    pub global_started: Arc<AtomicBool>,
+    pub monitor: Arc<PerformanceMonitor>,
 }
 
 impl HSDownloader {
@@ -109,29 +193,29 @@ impl HSDownloader {
     }
 
     pub fn new(config: DownloadConfig) -> Self {
-        let config = Arc::new(RwLock::new(config));
+        let monitor = config.monitor.clone();
+        let mut ws_client = None;
+        let mut socket_client = None;
 
-        let (ws_client, socket_client) = {
-            let cfg = config.blocking_read();
-            let mut ws_client = None;
-            let mut socket_client = None;
-
-            if cfg.use_callback_url {
-                if let Some(ref callback_url) = cfg.callback_url {
-                    if let Some(use_socket) = cfg.use_socket {
-                        #[cfg(feature = "socket")]
-                        if use_socket {
-                            socket_client = Some(Arc::new(tokio::sync::Mutex::new(SocketClient::new(callback_url.clone()))));
-                        }
-                        #[cfg(feature = "websocket")]
-                        if !use_socket {
-                            ws_client = Some(Arc::new(tokio::sync::Mutex::new(WebSocketClient::new(callback_url.clone()))));
-                        }
-                    }
+        if config.use_callback_url {
+            if let Some(ref callback_url) = config.callback_url {
+                let use_socket = config.use_socket.unwrap_or(false);
+                #[cfg(feature = "socket")]
+                if use_socket {
+                    socket_client = Some(Arc::new(tokio::sync::Mutex::new(SocketClient::new(callback_url.clone()))));
                 }
+                #[cfg(feature = "websocket")]
+                if !use_socket {
+                    ws_client = Some(Arc::new(tokio::sync::Mutex::new(WebSocketClient::new(callback_url.clone()))));
+                }
+                #[cfg(not(feature = "websocket"))]
+                let _ = !use_socket;
+                #[cfg(not(feature = "socket"))]
+                let _ = use_socket;
             }
-            (ws_client, socket_client)
-        };
+        }
+
+        let config = Arc::new(RwLock::new(config));
 
         HSDownloader {
             config,
@@ -139,6 +223,12 @@ impl HSDownloader {
             socket_client,
             cancel_token: Arc::new(tokio::sync::Mutex::new(None)),
             current_task_index: Arc::new(tokio::sync::Mutex::new(0)),
+            running: Arc::new(AtomicBool::new(false)),
+            run_notify: Arc::new(tokio::sync::Notify::new()),
+            started_tasks: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
+            completed_tasks: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
+            global_started: Arc::new(AtomicBool::new(false)),
+            monitor,
         }
     }
 
@@ -147,217 +237,152 @@ impl HSDownloader {
         let thread_count = if thread_count == 0 { num_cpus * 2 } else { thread_count };
         let chunk_size_mb = if chunk_size_mb == 0 { 10 } else { chunk_size_mb };
 
-        let config = DownloadConfig {
+        let config = DownloadConfig::new(
             tasks,
             thread_count,
             chunk_size_mb,
-            callback_func: None,
-            use_callback_url: false,
-            callback_url: None,
-            use_socket: None,
-            show_name: String::new(),
-            user_agent: UA.to_string(),
-            max_retries: 3,
-            retry_delay_ms: 1000,
-            max_retry_delay_ms: 30000,
-            speed_limit_bps: 0,
-            proxy_url: None,
-            headers: std::collections::HashMap::new(),
-        };
+            None,
+            false,
+            None,
+            None,
+            UA.to_string(),
+            std::collections::HashMap::new(),
+        );
 
         Self::new(config)
     }
 
     pub async fn start_download(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let mut cancel_guard = self.cancel_token.lock().await;
-        if cancel_guard.is_some() {
-            drop(cancel_guard);
-            return Err("downloader already running".into());
-        }
-
-        let token = tokio_util::sync::CancellationToken::new();
-        *cancel_guard = Some(token.clone());
-        drop(cancel_guard);
-
-        let event = Event {
-            event_type: EventType::Start,
-            name: "Start Download".to_string(),
-            show_name: "Global".to_string(),
-            id: String::new(),
-        };
-
-        send_message(event, HashMap::new(), &self.config, &self.ws_client, &self.socket_client).await?;
-
-        let tasks = {
-            let config = self.config.read().await;
-            config.tasks.clone()
-        };
-
-        let mut join_set = tokio::task::JoinSet::new();
-
-        for (index, task) in tasks.into_iter().enumerate() {
-            let token_clone = token.clone();
-            let config = self.config.clone();
-            let ws_client = self.ws_client.clone();
-            let socket_client = self.socket_client.clone();
-
-            join_set.spawn(async move {
-                Self::download_task(
-                    task,
-                    index,
-                    token_clone,
-                    config,
-                    ws_client,
-                    socket_client,
-                ).await
-            });
-        }
-
-        // 启动进度监控上报任务
-        let (progress_done_tx, mut progress_done_rx) = tokio::sync::mpsc::channel::<()>(1);
-        let monitor_config = self.config.clone();
-        let monitor_ws = self.ws_client.clone();
-        let monitor_socket = self.socket_client.clone();
-        let monitor_token = token.clone();
-        let monitor_handle = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
-            loop {
-                tokio::select! {
-                    _ = interval.tick() => {
-                        if let Some(monitor) = get_global_monitor().await {
-                            let mut stats = monitor.get_stats().await;
-                            
-                            // 兼容旧版 Golang 接口的字段命名 (各语言 Bindings 依赖这两个字段计算进度)
-                            if let Some(total_bytes) = stats.get("total_bytes").cloned() {
-                                stats.insert("Downloaded".to_string(), total_bytes);
-                            }
-                            let event = Event {
-                                event_type: EventType::Update,
-                                name: "Progress Update".to_string(),
-                                show_name: "Global".to_string(),
-                                id: String::new(),
-                            };
-                            let _ = send_message(event, stats, &monitor_config, &monitor_ws, &monitor_socket).await;
-                        }
-                    }
-                    _ = progress_done_rx.recv() => {
-                        break;
-                    }
-                    _ = monitor_token.cancelled() => {
-                        break;
-                    }
-                }
-            }
-        });
-
-        // 等待所有下载任务完成，或者被取消
-        while let Some(result) = join_set.join_next().await {
-            if let Err(e) = result {
-                eprintln!("Task failed: {:?}", e);
-            }
-            // 如果 token 被取消（暂停/停止），中止剩余任务
-            if token.is_cancelled() {
-                join_set.abort_all();
-                break;
-            }
-        }
-
-        // 停止进度监控
-        let _ = progress_done_tx.send(()).await;
-        let _ = monitor_handle.await;
-
-        let end_event = Event {
-            event_type: EventType::End,
-            name: "End All Downloads".to_string(),
-            show_name: "Global".to_string(),
-            id: String::new(),
-        };
-
-        send_message(end_event, HashMap::new(), &self.config, &self.ws_client, &self.socket_client).await?;
-
-        if let Some(monitor) = get_global_monitor().await {
-            monitor.print_stats().await;
-        }
-
-        let mut cancel_guard = self.cancel_token.lock().await;
-        *cancel_guard = None;
-        drop(cancel_guard);
-
-        Ok(())
+        self.start_run(false, false).await
     }
 
     pub async fn start_multiple_downloads(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let mut cancel_guard = self.cancel_token.lock().await;
-        if cancel_guard.is_some() {
-            drop(cancel_guard);
+        self.start_run(false, true).await
+    }
+
+    pub async fn resume_download(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.start_run(true, false).await
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    pub async fn is_stopped(&self) -> bool {
+        self.config.read().await.stopped.load(Ordering::SeqCst)
+    }
+
+    async fn wait_until_stopped(&self) {
+        loop {
+            if !self.running.load(Ordering::SeqCst) {
+                return;
+            }
+            let notified = self.run_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.running.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    async fn start_run(&self, resume: bool, multiple: bool) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if self.running.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return Err("downloader already running".into());
         }
 
         let token = tokio_util::sync::CancellationToken::new();
-        *cancel_guard = Some(token.clone());
-        drop(cancel_guard);
+        *self.cancel_token.lock().await = Some(token.clone());
+        self.config.write().await.cancel_token = Some(token.clone());
 
-        let event = Event {
-            event_type: EventType::Start,
-            name: "Start Batch Download".to_string(),
-            show_name: "Global".to_string(),
-            id: String::new(),
-        };
+        if !resume {
+            self.started_tasks.lock().await.clear();
+            self.completed_tasks.lock().await.clear();
+            if let Ok(mut rs) = self.config.read().await.resume_state.lock() {
+                rs.clear();
+            }
+            self.global_started.store(false, Ordering::SeqCst);
+        }
 
-        send_message(event, HashMap::new(), &self.config, &self.ws_client, &self.socket_client).await?;
+        if !self.global_started.swap(true, Ordering::SeqCst) {
+            let start_name = if multiple { "Start Batch Download" } else { "Start Download" };
+            let event = Event {
+                event_type: EventType::Start,
+                name: start_name.to_string(),
+                show_name: "Global".to_string(),
+                id: String::new(),
+            };
+            let _ = send_message(event, HashMap::new(), &self.config, &self.ws_client, &self.socket_client).await;
+        }
 
         let tasks = {
             let config = self.config.read().await;
             config.tasks.clone()
         };
+        let total = tasks.len();
+        let completed_snapshot = self.completed_tasks.lock().await.clone();
 
         let mut join_set = tokio::task::JoinSet::new();
 
         for (index, task) in tasks.into_iter().enumerate() {
+            if resume && completed_snapshot.contains(&index) {
+                continue;
+            }
+            let emit_start_one = {
+                let mut started = self.started_tasks.lock().await;
+                if started.contains(&index) {
+                    false
+                } else {
+                    started.insert(index);
+                    true
+                }
+            };
             let token_clone = token.clone();
             let config = self.config.clone();
             let ws_client = self.ws_client.clone();
             let socket_client = self.socket_client.clone();
+            let completed_tasks = self.completed_tasks.clone();
 
             join_set.spawn(async move {
                 Self::download_task(
                     task,
                     index,
+                    total,
                     token_clone,
                     config,
                     ws_client,
                     socket_client,
+                    emit_start_one,
+                    completed_tasks,
                 ).await
             });
         }
 
-        // 启动进度监控上报任务
+        // 启动进度监控上报任务（使用当前下载器独立统计）
         let (progress_done_tx, mut progress_done_rx) = tokio::sync::mpsc::channel::<()>(1);
         let monitor_config = self.config.clone();
         let monitor_ws = self.ws_client.clone();
         let monitor_socket = self.socket_client.clone();
         let monitor_token = token.clone();
+        let monitor = self.monitor.clone();
         let monitor_handle = tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
-                        if let Some(monitor) = get_global_monitor().await {
-                            let mut stats = monitor.get_stats().await;
-                            
-                            // 兼容旧版 Golang 接口的字段命名
-                            if let Some(total_bytes) = stats.get("total_bytes").cloned() {
-                                stats.insert("Downloaded".to_string(), total_bytes);
-                            }
-                            
-                            let event = Event {
-                                event_type: EventType::Update,
-                                name: "Progress Update".to_string(),
-                                show_name: "Global".to_string(),
-                                id: String::new(),
-                            };
-                            let _ = send_message(event, stats, &monitor_config, &monitor_ws, &monitor_socket).await;
+                        let mut stats = monitor.get_stats().await;
+                        // 兼容旧版 Golang 接口的字段命名 (各语言 Bindings 依赖这两个字段计算进度)
+                        if let Some(total_bytes) = stats.get("total_bytes").cloned() {
+                            stats.insert("Downloaded".to_string(), total_bytes);
                         }
+                        let event = Event {
+                            event_type: EventType::Update,
+                            name: "Progress Update".to_string(),
+                            show_name: "Global".to_string(),
+                            id: String::new(),
+                        };
+                        let _ = send_message(event, stats, &monitor_config, &monitor_ws, &monitor_socket).await;
                     }
                     _ = progress_done_rx.recv() => {
                         break;
@@ -369,14 +394,52 @@ impl HSDownloader {
             }
         });
 
+        let mut task_panic_error: Option<String> = None;
+
         // 等待所有下载任务完成，或者被取消
-        while let Some(result) = join_set.join_next().await {
-            if let Err(e) = result {
-                eprintln!("Task failed: {:?}", e);
-            }
-            if token.is_cancelled() {
-                join_set.abort_all();
-                break;
+        loop {
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => {
+                    // 等待任务响应取消并退出；超时后强制 abort，避免 stop/pause 被挂起
+                    let deadline = tokio::time::sleep(std::time::Duration::from_secs(2));
+                    tokio::pin!(deadline);
+                    loop {
+                        tokio::select! {
+                            res = join_set.join_next() => {
+                                match res {
+                                    Some(Ok(())) => {}
+                                    Some(Err(e)) => {
+                                        if !e.is_cancelled() {
+                                            eprintln!("Task failed: {:?}", e);
+                                        }
+                                    }
+                                    None => break,
+                                }
+                            }
+                            _ = &mut deadline => {
+                                join_set.abort_all();
+                                while join_set.join_next().await.is_some() {}
+                                break;
+                            }
+                        }
+                    }
+                    break;
+                }
+                res = join_set.join_next() => {
+                    match res {
+                        Some(Ok(())) => {}
+                        Some(Err(e)) => {
+                            if !e.is_cancelled() {
+                                eprintln!("Task failed: {:?}", e);
+                                if e.is_panic() {
+                                    task_panic_error = Some(format!("Task panicked: {:?}", e));
+                                }
+                            }
+                        }
+                        None => break,
+                    }
+                }
             }
         }
 
@@ -384,73 +447,100 @@ impl HSDownloader {
         let _ = progress_done_tx.send(()).await;
         let _ = monitor_handle.await;
 
-        let end_event = Event {
-            event_type: EventType::End,
-            name: "End Batch Download".to_string(),
-            show_name: "Global".to_string(),
-            id: String::new(),
-        };
+        if !token.is_cancelled() {
+            if let Some(err_msg) = task_panic_error {
+                let event = Event {
+                    event_type: EventType::Err,
+                    name: "Error".to_string(),
+                    show_name: "Global".to_string(),
+                    id: String::new(),
+                };
+                let mut data = HashMap::new();
+                data.insert("Error".to_string(), serde_json::Value::String(err_msg));
+                let _ = send_message(event, data, &self.config, &self.ws_client, &self.socket_client).await;
+            }
 
-        send_message(end_event, HashMap::new(), &self.config, &self.ws_client, &self.socket_client).await?;
+            let end_event = Event {
+                event_type: EventType::End,
+                name: if multiple { "End Batch Download".to_string() } else { "End All Downloads".to_string() },
+                show_name: "Global".to_string(),
+                id: String::new(),
+            };
 
-        let mut cancel_guard = self.cancel_token.lock().await;
-        *cancel_guard = None;
-        drop(cancel_guard);
+            let _ = send_message(end_event, HashMap::new(), &self.config, &self.ws_client, &self.socket_client).await;
+        }
+
+        self.monitor.print_stats().await;
+
+        *self.cancel_token.lock().await = None;
+        self.config.write().await.cancel_token = None;
+        self.running.store(false, Ordering::SeqCst);
+        self.run_notify.notify_waiters();
 
         Ok(())
     }
 
+    #[allow(unused_assignments)]
     async fn download_task(
         task: DownloadTask,
         index: usize,
+        total: usize,
         token: tokio_util::sync::CancellationToken,
         config: Arc<RwLock<DownloadConfig>>,
         #[cfg(feature = "websocket")] ws_client: Option<Arc<Mutex<WebSocketClient>>>,
         #[cfg(not(feature = "websocket"))] ws_client: Option<Arc<Mutex<()>>>,
         #[cfg(feature = "socket")] socket_client: Option<Arc<Mutex<SocketClient>>>,
         #[cfg(not(feature = "socket"))] socket_client: Option<Arc<Mutex<()>>>,
+        emit_start_one: bool,
+        completed_tasks: Arc<tokio::sync::Mutex<std::collections::HashSet<usize>>>,
     ) {
-        let total = {
-            let cfg = config.read().await;
-            cfg.tasks.len()
-        };
-
-        let start_event = Event {
-            event_type: EventType::StartOne,
-            name: "Start One Download".to_string(),
-            show_name: task.show_name.clone(),
-            id: task.id.clone(),
-        };
-
-        let mut data = HashMap::new();
-        data.insert("URL".to_string(), serde_json::Value::String(task.url.clone()));
-        data.insert("SavePath".to_string(), serde_json::Value::String(task.save_path.clone()));
-        data.insert("ShowName".to_string(), serde_json::Value::String(task.show_name.clone()));
-        data.insert("Index".to_string(), serde_json::Value::Number(serde_json::Number::from(index + 1)));
-        data.insert("Total".to_string(), serde_json::Value::Number(serde_json::Number::from(total)));
-
-        if let Err(e) = send_message(start_event, data, &config, &ws_client, &socket_client).await {
-            eprintln!("Failed to send start event: {:?}", e);
+        if token.is_cancelled() {
+            return;
         }
 
+        if emit_start_one {
+            let start_event = Event {
+                event_type: EventType::StartOne,
+                name: "Start One Download".to_string(),
+                show_name: task.show_name.clone(),
+                id: task.id.clone(),
+            };
+
+            let mut data = HashMap::new();
+            data.insert("URL".to_string(), serde_json::Value::String(task.url.clone()));
+            data.insert("SavePath".to_string(), serde_json::Value::String(task.save_path.clone()));
+            data.insert("ShowName".to_string(), serde_json::Value::String(task.show_name.clone()));
+            data.insert("Index".to_string(), serde_json::Value::Number(serde_json::Number::from(index + 1)));
+            data.insert("Total".to_string(), serde_json::Value::Number(serde_json::Number::from(total)));
+
+            if let Err(e) = send_message(start_event, data, &config, &ws_client, &socket_client).await {
+                eprintln!("Failed to send start event: {:?}", e);
+            }
+        }
+
+        let mut succeeded = false;
         let err: Option<Box<dyn std::error::Error + Send + Sync>> = {
-            let cfg = config.read().await;
-            let max_retries = cfg.max_retries;
-            let retry_delay_ms = cfg.retry_delay_ms;
-            let max_retry_delay_ms = cfg.max_retry_delay_ms;
-            drop(cfg);
+            let (max_retries, retry_delay_ms, max_retry_delay_ms) = {
+                let cfg = config.read().await;
+                (cfg.max_retries, cfg.retry_delay_ms, cfg.max_retry_delay_ms)
+            };
 
             let mut current_retry = 0;
             let mut delay = retry_delay_ms;
             let mut last_error: Option<Box<dyn std::error::Error + Send + Sync>> = None;
 
             loop {
+                if token.is_cancelled() {
+                    last_error = None;
+                    break;
+                }
                 let mut downloader = super::get_downloader::get_downloader(config.clone()).await;
                 let result = downloader.download(&task).await;
 
                 match result {
                     Ok(()) => {
-                        if current_retry > 0 {
+                        succeeded = true;
+                        if current_retry > 0 && !token.is_cancelled() {
                             let retry_event = Event {
                                 event_type: EventType::Msg,
                                 name: "Retry Success".to_string(),
@@ -461,9 +551,14 @@ impl HSDownloader {
                             retry_data.insert("Text".to_string(), serde_json::Value::String(format!("Retry {} succeeded", current_retry)));
                             let _ = send_message(retry_event, retry_data, &config, &ws_client, &socket_client).await;
                         }
+                        last_error = None;
                         break;
                     }
                     Err(e) => {
+                        if token.is_cancelled() {
+                            last_error = None;
+                            break;
+                        }
                         last_error = Some(e);
                         current_retry += 1;
 
@@ -481,16 +576,16 @@ impl HSDownloader {
                         retry_data.insert("Text".to_string(), serde_json::Value::String(format!("Retry {} failed, retrying in {}ms (max {})", current_retry, delay, max_retries)));
                         let _ = send_message(retry_event, retry_data, &config, &ws_client, &socket_client).await;
 
-                        if !token.is_cancelled() {
-                            tokio::time::sleep(tokio::time::Duration::from_millis(delay)).await;
+                        tokio::select! {
+                            _ = tokio::time::sleep(tokio::time::Duration::from_millis(delay)) => {}
+                            _ = token.cancelled() => {
+                                last_error = None;
+                                break;
+                            }
                         }
 
                         delay = (delay * 2).min(max_retry_delay_ms);
                     }
-                }
-
-                if token.is_cancelled() {
-                    break;
                 }
             }
 
@@ -499,6 +594,14 @@ impl HSDownloader {
             }
             last_error
         };
+
+        if succeeded {
+            completed_tasks.lock().await.insert(index);
+        }
+
+        if token.is_cancelled() {
+            return;
+        }
 
         let mut end_data = HashMap::new();
         end_data.insert("URL".to_string(), serde_json::Value::String(task.url));
@@ -564,31 +667,39 @@ impl HSDownloader {
     }
 
     pub async fn pause_download(&self) {
-        let mut cancel_guard = self.cancel_token.lock().await;
-        if let Some(token) = cancel_guard.take() {
+        let token = self.cancel_token.lock().await.clone();
+        if let Some(token) = token {
             token.cancel();
         }
-        drop(cancel_guard);
+        self.wait_until_stopped().await;
 
-        let event = Event {
-            event_type: EventType::Msg,
-            name: "Pause".to_string(),
-            show_name: "Global".to_string(),
-            id: String::new(),
-        };
+        if !self.is_stopped().await {
+            let event = Event {
+                event_type: EventType::Msg,
+                name: "Pause".to_string(),
+                show_name: "Global".to_string(),
+                id: String::new(),
+            };
 
-        let mut data = HashMap::new();
-        data.insert("Text".to_string(), serde_json::Value::String("Download paused".to_string()));
+            let mut data = HashMap::new();
+            data.insert("Text".to_string(), serde_json::Value::String("Download paused".to_string()));
 
-        let _ = send_message(event, data, &self.config, &self.ws_client, &self.socket_client).await;
-    }
-
-    pub async fn resume_download(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.start_download().await
+            let _ = send_message(event, data, &self.config, &self.ws_client, &self.socket_client).await;
+        }
     }
 
     pub async fn stop_download(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.pause_download().await;
+        // 先抑制后续事件，再取消任务并等待清理完成
+        {
+            let cfg = self.config.read().await;
+            cfg.stopped.store(true, Ordering::SeqCst);
+        }
+
+        let token = self.cancel_token.lock().await.clone();
+        if let Some(token) = token {
+            token.cancel();
+        }
+        self.wait_until_stopped().await;
 
         // 关闭网络连接
         #[cfg(feature = "websocket")]
@@ -603,26 +714,11 @@ impl HSDownloader {
             client.close();
         }
 
-        let event = Event {
-            event_type: EventType::Msg,
-            name: "Stop".to_string(),
-            show_name: "Global".to_string(),
-            id: String::new(),
-        };
-
-        let mut data = HashMap::new();
-        data.insert("Text".to_string(), serde_json::Value::String("Download stopped".to_string()));
-
-        send_message(event, data, &self.config, &self.ws_client, &self.socket_client).await?;
-
         Ok(())
     }
 
     pub async fn get_snapshot(&self, _task_id: &str) -> Option<HashMap<String, serde_json::Value>> {
-        if let Some(monitor) = get_global_monitor().await {
-            return Some(monitor.get_stats().await);
-        }
-        None
+        Some(self.monitor.get_stats().await)
     }
 }
 

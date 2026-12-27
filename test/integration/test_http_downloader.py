@@ -75,9 +75,10 @@ class TestHTTPBasicDownload:
 
 @pytest.mark.integration
 class TestHTTPUserAgent:
-    def test_custom_user_agent(self, tld_instance, base_url, tmp_download_dir):
+    def test_custom_user_agent(self, tld_instance, base_url, tmp_download_dir, test_server, manifest):
         url = f"{base_url}/tiny_1kb.bin"
         save_path = str(tmp_download_dir / "ua_test.bin")
+        log_start = len(test_server.request_log)
 
         dl = tld_instance._dl
         dl_id = dl.start_download(
@@ -91,6 +92,18 @@ class TestHTTPUserAgent:
 
         filepath = Path(save_path)
         assert filepath.exists()
+        assert md5_file(filepath) == str(manifest["tiny_1kb.bin"]["md5"])
+
+        requests = [
+            r for r in test_server.request_log[log_start:]
+            if r["path"].split("?")[0] == "/tiny_1kb.bin"
+        ]
+        methods = {r["method"] for r in requests}
+        assert "HEAD" in methods and "GET" in methods, f"应记录 HEAD 和 GET 请求: {methods}"
+        for r in requests:
+            assert r["headers"].get("user-agent") == "TLD-Test-Agent/1.0", (
+                f"{r['method']} 请求 UA 不正确: {r['headers'].get('user-agent')}"
+            )
 
 
 @pytest.mark.integration

@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
 use futures::sink::SinkExt;
@@ -9,6 +11,13 @@ use serde::{Deserialize, Serialize};
 use super::downloader::{Event, EventType};
 
 const WS_SEND_QUEUE_SIZE: usize = 1024;
+
+type WsStream = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+fn spawn_handle() -> tokio::runtime::Handle {
+    tokio::runtime::Handle::try_current()
+        .unwrap_or_else(|_| super::export::runtime_handle())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProgressMessageWs {
@@ -20,42 +29,37 @@ pub struct ProgressMessageWs {
 
 pub struct WebSocketClient {
     url: String,
-    connection: Arc<tokio::sync::Mutex<Option<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>>>>,
-    connected: Arc<tokio::sync::Mutex<bool>>,
+    connection: Arc<tokio::sync::Mutex<Option<WsStream>>>,
+    connected: Arc<AtomicBool>,
     send_queue: tokio::sync::broadcast::Sender<Vec<u8>>,
-    done: Arc<tokio::sync::Mutex<bool>>,
-    close_once: Arc<tokio::sync::Mutex<bool>>,
+    done: Arc<AtomicBool>,
+    close_once: Arc<AtomicBool>,
 }
 
 impl WebSocketClient {
     pub fn new(url: String) -> Self {
-        if url.is_empty() {
-            return WebSocketClient {
-                url,
-                connection: Arc::new(Mutex::new(None)),
-                connected: Arc::new(Mutex::new(false)),
-                send_queue: tokio::sync::broadcast::channel(WS_SEND_QUEUE_SIZE).0,
-                done: Arc::new(Mutex::new(false)),
-                close_once: Arc::new(Mutex::new(false)),
-            };
-        }
-
         let client = WebSocketClient {
-            url: url.clone(),
+            url,
             connection: Arc::new(Mutex::new(None)),
-            connected: Arc::new(Mutex::new(false)),
+            connected: Arc::new(AtomicBool::new(false)),
             send_queue: tokio::sync::broadcast::channel(WS_SEND_QUEUE_SIZE).0,
-            done: Arc::new(Mutex::new(false)),
-            close_once: Arc::new(Mutex::new(false)),
+            done: Arc::new(AtomicBool::new(false)),
+            close_once: Arc::new(AtomicBool::new(false)),
         };
 
-        client.connect();
-        client.start_write_loop();
+        if !client.url.is_empty() {
+            let handle = spawn_handle();
+            let connect_client = client.clone();
+            handle.spawn(async move {
+                connect_client.connect().await;
+            });
+            client.start_write_loop(&handle);
+        }
 
         client
     }
 
-    fn connect(&self) {
+    async fn connect(&self) {
         if self.url.is_empty() {
             return;
         }
@@ -65,21 +69,17 @@ impl WebSocketClient {
             return;
         }
 
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let result = rt.block_on(async {
-            connect_async(&ws_url).await
-        });
-
-        match result {
-            Ok((ws_stream, _)) => {
-                let mut connection = self.connection.blocking_lock();
+        match tokio::time::timeout(Duration::from_secs(10), connect_async(&ws_url)).await {
+            Ok(Ok((ws_stream, _))) => {
+                let mut connection = self.connection.lock().await;
                 *connection = Some(ws_stream);
-
-                let mut connected = self.connected.blocking_lock();
-                *connected = true;
+                self.connected.store(true, Ordering::SeqCst);
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 eprintln!("WebSocket连接失败: {:?}", e);
+            }
+            Err(_) => {
+                eprintln!("WebSocket连接超时: {}", ws_url);
             }
         }
     }
@@ -103,32 +103,38 @@ impl WebSocketClient {
         format!("{}websocket", ws_url)
     }
 
-    fn start_write_loop(&self) {
+    fn start_write_loop(&self, handle: &tokio::runtime::Handle) {
         let send_queue = self.send_queue.clone();
         let connection = self.connection.clone();
         let connected = self.connected.clone();
         let done = self.done.clone();
 
-        tokio::spawn(async move {
+        handle.spawn(async move {
             let mut receiver = send_queue.subscribe();
 
             loop {
+                if done.load(Ordering::SeqCst) {
+                    break;
+                }
                 tokio::select! {
-                    _ = async {
-                        let d = done.lock().await;
-                        *d
-                    } => {
-                        break;
+                    _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                        if done.load(Ordering::SeqCst) {
+                            break;
+                        }
                     }
                     result = receiver.recv() => {
                         match result {
                             Ok(payload) => {
+                                if done.load(Ordering::SeqCst) {
+                                    break;
+                                }
                                 if let Err(e) = Self::write_raw(&connection, &connected, payload).await {
                                     eprintln!("Write failed: {:?}", e);
                                     break;
                                 }
                             }
-                            Err(_) => break,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
                     }
                 }
@@ -137,18 +143,15 @@ impl WebSocketClient {
     }
 
     async fn write_raw(
-        connection: &Arc<Mutex<Option<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>>>>,
-        connected: &Arc<Mutex<bool>>,
+        connection: &Arc<Mutex<Option<WsStream>>>,
+        connected: &Arc<AtomicBool>,
         payload: Vec<u8>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let mut conn_guard = connection.lock().await;
-        let conn = conn_guard.as_mut().ok_or("websocket not connected")?;
-
-        let conn_connected = connected.lock().await;
-        if !*conn_connected {
+        if !connected.load(Ordering::SeqCst) {
             return Err("websocket not connected".into());
         }
-        drop(conn_connected);
+        let mut conn_guard = connection.lock().await;
+        let conn = conn_guard.as_mut().ok_or("websocket not connected")?;
 
         let message = Message::Text(String::from_utf8(payload)?.into());
         conn.send(message).await?;
@@ -157,22 +160,17 @@ impl WebSocketClient {
     }
 
     pub async fn send_message(&self, event: Event, data: HashMap<String, serde_json::Value>) {
-        let done = self.done.lock().await;
-        if *done {
+        if self.done.load(Ordering::SeqCst) {
             return;
         }
-        drop(done);
-
-        let connected = self.connected.lock().await;
-        if !*connected {
+        if !self.connected.load(Ordering::SeqCst) {
             return;
         }
-        drop(connected);
 
         let data_bytes = match serde_json::to_string(&data) {
             Ok(bytes) => bytes,
             Err(e) => {
-                eprintln!("序列化额外数据失�? {:?}", e);
+                eprintln!("序列化额外数据失败: {:?}", e);
                 return;
             }
         };
@@ -185,7 +183,7 @@ impl WebSocketClient {
         let json_data = match serde_json::to_string(&message) {
             Ok(data) => data,
             Err(e) => {
-                eprintln!("序列化消息失�? {:?}", e);
+                eprintln!("序列化消息失败: {:?}", e);
                 return;
             }
         };
@@ -197,36 +195,26 @@ impl WebSocketClient {
             return;
         }
 
-        match self.send_queue.send(json_data) {
-            Ok(_) => {}
-            Err(_) => {
-                eprintln!("WebSocket发送队列阻塞，丢弃非进度消息");
-            }
+        if self.send_queue.send(json_data).is_err() {
+            eprintln!("WebSocket发送队列阻塞，丢弃非进度消息");
         }
     }
 
     pub fn close(&self) {
-        let mut close_once = self.close_once.blocking_lock();
-        if *close_once {
+        if self.close_once.swap(true, Ordering::SeqCst) {
             return;
         }
-        *close_once = true;
-        drop(close_once);
+        self.done.store(true, Ordering::SeqCst);
+        self.connected.store(false, Ordering::SeqCst);
 
-        let mut done = self.done.blocking_lock();
-        *done = true;
-        drop(done);
-
-        let mut connection = self.connection.blocking_lock();
-        if let Some(mut conn) = connection.take() {
-            let _ = tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(conn.close(None))
-            });
-        }
-        drop(connection);
-
-        let mut connected = self.connected.blocking_lock();
-        *connected = false;
+        let connection = self.connection.clone();
+        let handle = spawn_handle();
+        handle.spawn(async move {
+            let mut guard = connection.lock().await;
+            if let Some(mut conn) = guard.take() {
+                let _ = conn.close(None).await;
+            }
+        });
     }
 }
 

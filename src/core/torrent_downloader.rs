@@ -15,12 +15,12 @@ use super::performance_monitor::PerformanceMonitor;
 /// Based on librqbit - Rust BitTorrent client library
 pub struct TorrentDownloader {
     base: BaseDownloader,
-    monitor: Option<Arc<PerformanceMonitor>>,
+    monitor: Arc<PerformanceMonitor>,
 }
 
 impl TorrentDownloader {
     pub async fn new(config: Arc<RwLock<DownloadConfig>>) -> Self {
-        let monitor = super::performance_monitor::get_global_monitor().await;
+        let monitor = { config.read().await.monitor.clone() };
 
         TorrentDownloader {
             base: BaseDownloader {
@@ -80,6 +80,17 @@ impl Downloader for TorrentDownloader {
 
         eprintln!("BT download started, waiting for completion...");
 
+        let token = self
+            .base
+            .config
+            .as_ref()
+            .unwrap()
+            .read()
+            .await
+            .cancel_token
+            .clone()
+            .unwrap_or_else(tokio_util::sync::CancellationToken::new);
+
         // Poll for download completion
         let mut last_reported_bytes: u64 = 0;
         loop {
@@ -90,15 +101,13 @@ impl Downloader for TorrentDownloader {
             let total = stats.total_bytes;
 
             // Update progress
-            if let Some(ref monitor) = self.monitor {
-                let new_bytes = downloaded.saturating_sub(last_reported_bytes);
-                if new_bytes > 0 {
-                    if last_reported_bytes == 0 {
-                        monitor.set_total_bytes(total as i64);
-                    }
-                    monitor.add_bytes(new_bytes as i64).await;
-                    last_reported_bytes = downloaded;
+            let new_bytes = downloaded.saturating_sub(last_reported_bytes);
+            if new_bytes > 0 {
+                if last_reported_bytes == 0 {
+                    self.monitor.set_total_bytes(total as i64);
                 }
+                self.monitor.add_bytes(new_bytes as i64).await;
+                last_reported_bytes = downloaded;
             }
 
             // Check if completed
@@ -108,9 +117,9 @@ impl Downloader for TorrentDownloader {
             }
 
             // Check if cancelled
-            if !self.base.running {
+            if !self.base.running || token.is_cancelled() {
                 eprintln!("BT download cancelled by user");
-                return Err("BT download cancelled by user".into());
+                return Err("cancelled".into());
             }
         }
 
@@ -134,7 +143,7 @@ impl Default for TorrentDownloader {
     fn default() -> Self {
         TorrentDownloader {
             base: BaseDownloader::new(),
-            monitor: None,
+            monitor: Arc::new(PerformanceMonitor::new()),
         }
     }
 }
