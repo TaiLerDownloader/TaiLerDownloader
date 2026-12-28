@@ -4,11 +4,16 @@ use std::sync::Arc;
 use std::str::FromStr;
 use tokio::sync::RwLock;
 use sha2::Digest;
+use futures::StreamExt;
 
 use super::downloader_interface::{Downloader, BaseDownloader};
 use super::downloader::{DownloadTask, DownloadConfig};
 use super::performance_monitor::PerformanceMonitor;
-use super::file_utils::create_download_file;
+use super::file_utils::{create_download_file, validate_file_size, validate_save_path, MAX_FILE_SIZE};
+
+/// Metalink 描述文件最大允许体积，防止恶意超大响应占满内存
+const MAX_METALINK_XML_BYTES: usize = 4 * 1024 * 1024;
+const METALINK_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Metalink Downloader
 /// Supports Metalink 4.0 (.metalink / .meta4) format
@@ -37,6 +42,7 @@ impl MetalinkDownloader {
         sha256_hex: &str,
         sha512_hex: &str,
     ) -> bool {
+        let mut saw_supported = false;
         for hash in hashes {
             let hash_type = hash.r#type.as_deref().unwrap_or("").trim().to_lowercase();
             let expected = hash.value.trim().to_lowercase();
@@ -47,12 +53,14 @@ impl MetalinkDownloader {
                 _ => None,
             };
             if let Some(actual) = actual {
+                saw_supported = true;
                 if actual != expected {
                     return false;
                 }
             }
         }
-        true
+        // 提供了哈希却没有任何受支持算法时采取失败关闭策略
+        hashes.is_empty() || saw_supported
     }
 }
 
@@ -61,6 +69,8 @@ impl Downloader for MetalinkDownloader {
     async fn download(&mut self, task: &DownloadTask) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let url = &task.url;
         let save_path = task.save_path.clone();
+        validate_save_path(&save_path)?;
+        super::http_downloader::validate_http_url(url)?;
         let config = self.base.config.as_ref().unwrap().clone();
         let token = config
             .read()
@@ -92,10 +102,33 @@ impl Downloader for MetalinkDownloader {
             return Err(format!("Failed to fetch Metalink file: HTTP {}", meta_response.status()).into());
         }
 
-        let xml_text = meta_response
-            .text()
-            .await
-            .map_err(|e| format!("Failed to read Metalink content: {}", e))?;
+        // 限流读取 Metalink 描述内容，避免恶意超大响应导致内存耗尽
+        let mut xml_bytes: Vec<u8> = Vec::new();
+        let mut meta_stream = meta_response.bytes_stream();
+        loop {
+            let chunk = tokio::select! {
+                _ = token.cancelled() => return Err("cancelled".into()),
+                res = tokio::time::timeout(METALINK_BODY_TIMEOUT, meta_stream.next()) => match res {
+                    Ok(v) => v,
+                    Err(_) => return Err("Failed to read Metalink content: timeout".into()),
+                }
+            };
+            match chunk {
+                Some(Ok(bytes)) => {
+                    if xml_bytes.len().saturating_add(bytes.len()) > MAX_METALINK_XML_BYTES {
+                        return Err(format!(
+                            "Metalink file too large (limit {} bytes)",
+                            MAX_METALINK_XML_BYTES
+                        ).into());
+                    }
+                    xml_bytes.extend_from_slice(&bytes);
+                }
+                Some(Err(e)) => return Err(format!("Failed to read Metalink content: {}", e).into()),
+                None => break,
+            }
+        }
+        let xml_text = String::from_utf8(xml_bytes)
+            .map_err(|e| format!("Failed to read Metalink content: invalid UTF-8: {}", e))?;
 
         // 2. Parse Metalink XML
         let metalink = metalink::Metalink4::from_str(&xml_text)
@@ -110,7 +143,15 @@ impl Downloader for MetalinkDownloader {
         let file_name = &file_entry.name;
 
         eprintln!("Metalink file name: {}", file_name);
-        let expected_size = file_entry.size.map(|s| s as i64);
+        let expected_size = match file_entry.size {
+            Some(s) => {
+                let size = i64::try_from(s)
+                    .map_err(|_| format!("Metalink file size too large: {}", s))?;
+                validate_file_size(size).map_err(|e| format!("Invalid Metalink file size: {}", e))?;
+                Some(size)
+            }
+            None => None,
+        };
         if let Some(size) = expected_size {
             eprintln!("Metalink file size: {} bytes ({:.2} MB)", size, size as f64 / 1024.0 / 1024.0);
             self.monitor.set_total_bytes(size);
@@ -119,13 +160,13 @@ impl Downloader for MetalinkDownloader {
         // 4. Extract all HTTP(S) mirror URLs, sorted by priority
         let mut mirror_urls: Vec<(u32, String)> = file_entry.urls.iter()
             .filter_map(|u| {
-                let url_str = u.value.clone();
-                if url_str.starts_with("http://") || url_str.starts_with("https://") {
-                    // Lower priority is better (Metalink spec)
-                    Some((u.priority.unwrap_or(999999), url_str))
-                } else {
-                    None
+                let url_str = u.value.trim().to_string();
+                let parsed = url::Url::parse(&url_str).ok()?;
+                if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().map(|h| h.is_empty()).unwrap_or(true) {
+                    return None;
                 }
+                // Lower priority is better (Metalink spec)
+                Some((u.priority.unwrap_or(999999), url_str))
             })
             .collect();
 
@@ -174,7 +215,9 @@ impl Downloader for MetalinkDownloader {
                 continue;
             }
 
-            if let (Some(expected), Some(actual)) = (expected_size, response.content_length().map(|v| v as i64)) {
+            let response_len = response.content_length()
+                .and_then(|v| i64::try_from(v).ok());
+            if let (Some(expected), Some(actual)) = (expected_size, response_len) {
                 if expected != actual {
                     last_error = Some(format!("Metalink mirror {} size mismatch: expected {}, got {}", mirror_url, expected, actual));
                     eprintln!("{}", last_error.as_ref().unwrap());
@@ -182,7 +225,7 @@ impl Downloader for MetalinkDownloader {
                 }
             }
 
-            let total = response.content_length().unwrap_or(0) as i64;
+            let total = response_len.unwrap_or(0);
             if total > 0 {
                 self.monitor.set_total_bytes(total);
             }
@@ -198,17 +241,30 @@ impl Downloader for MetalinkDownloader {
             let mut sha256 = sha2::Sha256::new();
             let mut sha512 = sha2::Sha512::new();
             let mut stream_error: Option<String> = None;
+            let size_cap = expected_size.unwrap_or(MAX_FILE_SIZE);
 
-            use futures::StreamExt;
             use tokio::io::AsyncWriteExt;
 
             loop {
                 let chunk = tokio::select! {
                     _ = token.cancelled() => return Err("cancelled".into()),
-                    item = stream.next() => item,
+                    res = tokio::time::timeout(METALINK_BODY_TIMEOUT, stream.next()) => match res {
+                        Ok(item) => item,
+                        Err(_) => {
+                            stream_error = Some("Stream read timeout".to_string());
+                            break;
+                        }
+                    },
                 };
                 match chunk {
                     Some(Ok(bytes)) => {
+                        if downloaded.saturating_add(bytes.len() as i64) > size_cap {
+                            stream_error = Some(format!(
+                                "Metalink mirror {} response exceeded expected size ({} bytes)",
+                                mirror_url, size_cap
+                            ));
+                            break;
+                        }
                         if let Err(e) = file.write_all(&bytes).await {
                             stream_error = Some(format!("Write failed: {}", e));
                             break;

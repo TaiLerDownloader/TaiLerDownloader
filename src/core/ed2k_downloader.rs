@@ -6,7 +6,9 @@ use tokio::sync::RwLock;
 use super::downloader_interface::{Downloader, BaseDownloader};
 use super::downloader::{DownloadTask, DownloadConfig};
 use super::performance_monitor::PerformanceMonitor;
-use super::file_utils::create_download_file;
+use super::file_utils::{create_download_file, validate_file_size, validate_save_path, MAX_FILE_SIZE};
+
+const ED2K_RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// ED2K downloader implementation
 /// Parses ed2k://|file|<name>|<size>|<hash>|/ format URLs
@@ -65,10 +67,17 @@ impl ED2KDownloader {
 
         let size: u64 = parts[3].parse()
             .map_err(|_| format!("Failed to parse ED2K file size: '{}'", parts[3]))?;
+        if size > i64::MAX as u64 {
+            return Err(format!("ED2K file size too large: {}", size));
+        }
 
         let hash = parts[4].to_string();
         if hash.len() != 32 {
             return Err(format!("Invalid ED2K hash length: {} (should be 32)", hash.len()));
+        }
+        // 仅允许 ASCII 字母数字，防止将路径分隔符、查询符等注入网关 URL
+        if !hash.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(format!("Invalid ED2K hash: '{}' (must be 32 alphanumeric characters)", hash));
         }
 
         Ok(Ed2kInfo { name, size, hash })
@@ -101,11 +110,16 @@ impl Downloader for ED2KDownloader {
     async fn download(&mut self, task: &DownloadTask) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let ed2k_info = Self::parse_ed2k_url(&task.url)
             .map_err(|e| format!("Failed to parse ED2K URL: {}", e))?;
+        validate_save_path(&task.save_path)?;
+        let expected_size = i64::try_from(ed2k_info.size)
+            .map_err(|_| format!("ED2K file size too large: {}", ed2k_info.size))?;
+        validate_file_size(expected_size)
+            .map_err(|e| format!("Invalid ED2K file size: {}", e))?;
 
         eprintln!("ED2K Download: {} ({} bytes, hash={})",
             ed2k_info.name, ed2k_info.size, ed2k_info.hash);
 
-        self.monitor.set_total_bytes(ed2k_info.size as i64);
+        self.monitor.set_total_bytes(expected_size);
 
         let config = self.base.config.as_ref().unwrap().clone();
         let token = config
@@ -124,8 +138,11 @@ impl Downloader for ED2KDownloader {
         // Try gateway request, return friendly error on failure
         let response = tokio::select! {
             _ = token.cancelled() => return Err("cancelled".into()),
-            res = client.get(&gateway_url).send() => res
-                .map_err(|e| format!("ED2K gateway request failed ({}): {}", gateway_url, e))?,
+            res = tokio::time::timeout(ED2K_RESPONSE_TIMEOUT, client.get(&gateway_url).send()) => match res {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(e)) => return Err(format!("ED2K gateway request failed ({}): {}", gateway_url, e).into()),
+                Err(_) => return Err(format!("ED2K gateway request timed out ({})", gateway_url).into()),
+            },
         };
 
         let status = response.status();
@@ -137,13 +154,23 @@ impl Downloader for ED2KDownloader {
             ).into());
         }
 
-        let total = response.content_length().unwrap_or(ed2k_info.size) as i64;
+        let total = match response.content_length() {
+            Some(len) => {
+                let len = i64::try_from(len)
+                    .map_err(|_| format!("ED2K gateway Content-Length too large: {}", len))?;
+                validate_file_size(len)
+                    .map_err(|e| format!("Invalid ED2K response size: {}", e))?;
+                len
+            }
+            None => expected_size,
+        };
         self.monitor.set_total_bytes(total);
 
         let mut file = create_download_file(&task.save_path, Some(total)).await?;
 
         let mut stream = response.bytes_stream();
         let mut downloaded: i64 = 0;
+        let size_cap = if expected_size > 0 { expected_size } else { MAX_FILE_SIZE };
 
         use futures::StreamExt;
         use tokio::io::AsyncWriteExt;
@@ -151,17 +178,30 @@ impl Downloader for ED2KDownloader {
         loop {
             let chunk = tokio::select! {
                 _ = token.cancelled() => return Err("cancelled".into()),
-                item = stream.next() => item,
+                res = tokio::time::timeout(ED2K_RESPONSE_TIMEOUT, stream.next()) => match res {
+                    Ok(item) => item,
+                    Err(_) => return Err("ED2K gateway stream read timeout".into()),
+                },
             };
             let bytes = match chunk {
                 Some(Ok(bytes)) => bytes,
                 Some(Err(e)) => return Err(format!("Stream read error: {}", e).into()),
                 None => break,
             };
+            if downloaded.saturating_add(bytes.len() as i64) > size_cap {
+                return Err(format!(
+                    "ED2K gateway response exceeded expected size ({} bytes)",
+                    size_cap
+                ).into());
+            }
             file.write_all(&bytes).await
                 .map_err(|e| format!("Write failed: {}", e))?;
             downloaded += bytes.len() as i64;
             self.monitor.add_bytes(bytes.len() as i64).await;
+        }
+
+        if expected_size > 0 && downloaded != expected_size {
+            return Err(format!("ED2K download incomplete: {}/{} bytes", downloaded, expected_size).into());
         }
 
         eprintln!("ED2K download complete: {:.2} MB ({})",
@@ -243,6 +283,22 @@ mod tests {
         let result = ED2KDownloader::parse_ed2k_url(url);
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("Unsupported"));
+    }
+
+    #[test]
+    fn test_parse_ed2k_non_hex_hash_rejected() {
+        let url = "ed2k://|file|test.iso|1024|../../../../../../../../../../../../../../|/";
+        let result = ED2KDownloader::parse_ed2k_url(url);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("Invalid ED2K hash"));
+    }
+
+    #[test]
+    fn test_parse_ed2k_size_overflow_rejected() {
+        let url = "ed2k://|file|test.iso|18446744073709551615|ABCDEF1234567890ABCDEF1234567890|/";
+        let result = ED2KDownloader::parse_ed2k_url(url);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("too large"));
     }
 
     #[test]

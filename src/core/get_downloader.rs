@@ -49,7 +49,11 @@ pub async fn get_downloader(
                     cfg.tasks.first().cloned()
                 };
                 if let Some(ref probe_task) = probe_task {
-                    if probe_h3_support(&url, &config, probe_task).await {
+                    // 仅对 https:// 探测 HTTP/3，避免明文 HTTP 误入 QUIC/TLS 流程
+                    let is_https = url::Url::parse(&url)
+                        .map(|u| u.scheme() == "https")
+                        .unwrap_or(false);
+                    if is_https && probe_h3_support(&url, &config, probe_task).await {
                         eprintln!("Server supports HTTP/3, using QUIC download");
                         return Box::new(HTTP3Downloader::new(config).await) as Box<dyn Downloader>;
                     }

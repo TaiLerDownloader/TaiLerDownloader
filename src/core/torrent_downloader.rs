@@ -1,14 +1,16 @@
 #![cfg(feature = "torrent")]
 
 use std::sync::Arc;
+use std::time::Duration;
 use std::path::PathBuf;
 use tokio::sync::RwLock;
 
-use librqbit::{AddTorrent, AddTorrentOptions, Session};
+use librqbit::{AddTorrent, AddTorrentOptions, Session, SessionOptions};
 
 use super::downloader_interface::{Downloader, BaseDownloader};
 use super::downloader::{DownloadTask, DownloadConfig};
 use super::performance_monitor::PerformanceMonitor;
+use super::file_utils::{validate_file_size, validate_save_path};
 
 /// BitTorrent Downloader
 /// Supports magnet: links, torrent file URLs, DHT network, PEX (Peer Exchange)
@@ -31,27 +33,31 @@ impl TorrentDownloader {
             monitor,
         }
     }
-}
 
-#[async_trait::async_trait]
-impl Downloader for TorrentDownloader {
-    async fn download(&mut self, task: &DownloadTask) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // Determine output directory (get parent from save_path)
-        let save_path = PathBuf::from(&task.save_path);
-        let output_dir = save_path.parent()
-            .unwrap_or_else(|| std::path::Path::new("."))
-            .to_path_buf();
-
-        eprintln!("BT download: {} -> {:?}", task.url, output_dir);
-
-        // Create librqbit Session
-        let session = Session::new(output_dir).await
-            .map_err(|e| format!("Failed to create BT Session: {}", e))?;
+    async fn download_with_session(
+        &mut self,
+        session: &Arc<Session>,
+        task: &DownloadTask,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let token = self
+            .base
+            .config
+            .as_ref()
+            .unwrap()
+            .read()
+            .await
+            .cancel_token
+            .clone()
+            .unwrap_or_else(tokio_util::sync::CancellationToken::new);
+        if token.is_cancelled() {
+            return Err("cancelled".into());
+        }
 
         // Build AddTorrent parameters
         let add_torrent = if task.url.starts_with("magnet:") {
             AddTorrent::from_url(&task.url)
         } else if task.url.ends_with(".torrent") {
+            super::http_downloader::validate_http_url(&task.url)?;
             // .torrent file URL - first download file content
             AddTorrent::from_url(&task.url)
         } else {
@@ -63,8 +69,17 @@ impl Downloader for TorrentDownloader {
             ..Default::default()
         };
 
-        let response = session.add_torrent(add_torrent, Some(opts)).await
-            .map_err(|e| format!("Failed to add torrent: {}", e))?;
+        let response = tokio::select! {
+            _ = token.cancelled() => return Err("cancelled".into()),
+            res = tokio::time::timeout(
+                Duration::from_secs(120),
+                session.add_torrent(add_torrent, Some(opts)),
+            ) => match res {
+                Ok(Ok(response)) => response,
+                Ok(Err(e)) => return Err(format!("Failed to add torrent: {}", e).into()),
+                Err(_) => return Err("Timed out adding torrent".into()),
+            }
+        };
 
         let handle = match response {
             librqbit::AddTorrentResponse::Added(_, handle) => handle,
@@ -80,25 +95,27 @@ impl Downloader for TorrentDownloader {
 
         eprintln!("BT download started, waiting for completion...");
 
-        let token = self
-            .base
-            .config
-            .as_ref()
-            .unwrap()
-            .read()
-            .await
-            .cancel_token
-            .clone()
-            .unwrap_or_else(tokio_util::sync::CancellationToken::new);
-
         // Poll for download completion
         let mut last_reported_bytes: u64 = 0;
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            tokio::select! {
+                _ = token.cancelled() => {
+                    eprintln!("BT download cancelled by user");
+                    return Err("cancelled".into());
+                }
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
 
             let stats = handle.stats();
             let downloaded = stats.progress_bytes;
             let total = stats.total_bytes;
+
+            if total > 0 {
+                let total_i64 = i64::try_from(total)
+                    .map_err(|_| format!("Torrent size too large: {}", total))?;
+                validate_file_size(total_i64)
+                    .map_err(|e| format!("Invalid torrent size: {}", e))?;
+            }
 
             // Update progress
             let new_bytes = downloaded.saturating_sub(last_reported_bytes);
@@ -124,6 +141,38 @@ impl Downloader for TorrentDownloader {
         }
 
         Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl Downloader for TorrentDownloader {
+    async fn download(&mut self, task: &DownloadTask) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        validate_save_path(&task.save_path)?;
+
+        // Determine output directory (get parent from save_path)
+        let save_path = PathBuf::from(&task.save_path);
+        let output_dir = save_path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .to_path_buf();
+
+        eprintln!("BT download: {} -> {:?}", task.url, output_dir);
+
+        // 显式禁用本地监听/uTP：当前只使用 TCP 连接，同时规避 librqbit-utp
+        // 依赖 ringbuf 0.4.8 中未被触发的 Consumer::skip/clear 告警路径（见安全报告）。
+        let session_opts = SessionOptions {
+            listen: None,
+            ..Default::default()
+        };
+        // Create librqbit Session
+        let session = Session::new_with_opts(output_dir, session_opts).await
+            .map_err(|e| format!("Failed to create BT Session: {}", e))?;
+
+        let result = self.download_with_session(&session, task).await;
+
+        // 无论成功、失败或取消都停止后台 torrent 任务，避免连接与写入泄漏
+        session.stop().await;
+        result
     }
 
     fn get_type(&self) -> String {

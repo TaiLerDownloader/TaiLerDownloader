@@ -11,17 +11,81 @@ use tokio_util::sync::CancellationToken;
 use super::downloader_interface::{Downloader, BaseDownloader};
 use super::downloader::{DownloadTask, DownloadChunk, DownloadConfig, RateLimiter, UA};
 use super::performance_monitor::PerformanceMonitor;
-use super::file_utils::create_download_file;
+use super::file_utils::{create_download_file, validate_file_size, validate_save_path};
 
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// 等待响应头的超时时间，防止服务端接受连接后长时间不返回响应
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+/// 客户端缓存上限，避免频繁切换代理 URL 造成无界内存增长
+const MAX_CLIENT_CACHE_ENTRIES: usize = 32;
 
 /// 按代理地址缓存的 HTTP 客户端（空字符串代表直连/禁用系统代理）
 static CLIENT_CACHE: once_cell::sync::Lazy<tokio::sync::Mutex<std::collections::HashMap<String, Client>>> =
     once_cell::sync::Lazy::new(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
 
+/// 校验代理 URL：仅允许 http/https 代理，拒绝其他 scheme 与非法地址。
+pub(crate) fn validate_proxy_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() > 2048 || trimmed.chars().any(|c| c.is_control()) {
+        return Err("Invalid proxy URL: contains control characters or is too long".to_string());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("Invalid proxy URL: {}", e))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(format!(
+                "Unsupported proxy scheme '{}': only http/https proxies are supported",
+                other
+            ))
+        }
+    }
+    if parsed.host_str().map(|h| h.is_empty()).unwrap_or(true) {
+        return Err("Invalid proxy URL: missing host".to_string());
+    }
+    if parsed.port() == Some(0) {
+        return Err("Invalid proxy URL: invalid port".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// 校验 HTTP(S) 下载 URL，仅允许 http/https 且必须包含 host。
+pub(crate) fn validate_http_url(raw: &str) -> Result<url::Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 8192 || trimmed.chars().any(|c| c.is_control()) {
+        return Err("Invalid URL: empty, too long, or contains control characters".to_string());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("Invalid URL: {}", e))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => return Err(format!("Unsupported URL scheme '{}': only http/https are supported", other)),
+    }
+    if parsed.host_str().map(|h| h.is_empty()).unwrap_or(true) {
+        return Err("Invalid URL: missing host".to_string());
+    }
+    Ok(parsed)
+}
+
+/// 在取消令牌与超时约束下发送请求，避免服务端挂起连接时任务无限阻塞。
+pub(crate) async fn send_request_with_timeout(
+    request: reqwest::RequestBuilder,
+    token: &CancellationToken,
+) -> Result<reqwest::Response, Box<dyn std::error::Error + Send + Sync>> {
+    tokio::select! {
+        _ = token.cancelled() => Err("cancelled".into()),
+        res = tokio::time::timeout(RESPONSE_TIMEOUT, request.send()) => match res {
+            Ok(Ok(resp)) => Ok(resp),
+            Ok(Err(e)) => Err(e.into()),
+            Err(_) => Err("request timed out".into()),
+        }
+    }
+}
+
 /// 获取可复用的 HTTP Client（Chrome 133 TLS 指纹），支持可选代理
 pub(crate) async fn get_client(proxy_url: Option<&str>) -> Result<Client, Box<dyn std::error::Error + Send + Sync>> {
-    let key = proxy_url.unwrap_or("").trim().to_string();
+    let key = validate_proxy_url(proxy_url.unwrap_or(""))?;
     {
         let cache = CLIENT_CACHE.lock().await;
         if let Some(client) = cache.get(&key) {
@@ -48,6 +112,11 @@ pub(crate) async fn get_client(proxy_url: Option<&str>) -> Result<Client, Box<dy
 
     let client = builder.build().map_err(|e| format!("Failed to create HTTP client: {}", e))?;
     let mut cache = CLIENT_CACHE.lock().await;
+    if cache.len() >= MAX_CLIENT_CACHE_ENTRIES {
+        if let Some(evict_key) = cache.keys().next().cloned() {
+            cache.remove(&evict_key);
+        }
+    }
     cache.insert(key, client.clone());
     Ok(client)
 }
@@ -71,10 +140,8 @@ pub(crate) async fn build_request_headers(
     headers.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    if let Some((start, end)) = range {
-        headers.insert(RANGE, HeaderValue::from_str(&format!("bytes={}-{}", start, end))?);
-    }
 
+    // 自定义 headers 先写入，随后强制写入 Range，防止调用方 headers 覆盖分片范围导致数据错位
     for (key, value) in global_headers {
         if let (Ok(name), Ok(val)) = (key.parse::<reqwest::header::HeaderName>(), value.parse::<reqwest::header::HeaderValue>()) {
             headers.insert(name, val);
@@ -84,6 +151,12 @@ pub(crate) async fn build_request_headers(
         if let (Ok(name), Ok(val)) = (key.parse::<reqwest::header::HeaderName>(), value.parse::<reqwest::header::HeaderValue>()) {
             headers.insert(name, val);
         }
+    }
+    if let Some((start, end)) = range {
+        if start < 0 || end < start {
+            return Err(format!("Invalid byte range: {}-{}", start, end).into());
+        }
+        headers.insert(RANGE, HeaderValue::from_str(&format!("bytes={}-{}", start, end))?);
     }
 
     Ok(headers)
@@ -278,6 +351,8 @@ impl ChunkWorker {
 const MIN_REASSIGN_SIZE: i64 = 2 * 1024 * 1024;
 /// Maximum concurrent connections
 const MAX_CONNECTIONS: usize = 64;
+/// 单次下载最多允许的分块数量，防止异常大小/参数造成内存膨胀
+const MAX_CHUNKS: usize = 16384;
 
 fn stop_watcher(done: &Arc<AtomicBool>, handle: &tokio::task::JoinHandle<()>) {
     done.store(true, Ordering::Relaxed);
@@ -314,14 +389,14 @@ impl HTTPDownloader {
         }
     }
 
-    async fn get_file_size(&self, task: &DownloadTask) -> Result<i64, Box<dyn std::error::Error + Send + Sync>> {
+    async fn get_file_size(&self, task: &DownloadTask, token: &CancellationToken) -> Result<i64, Box<dyn std::error::Error + Send + Sync>> {
         let config = self.base.config.as_ref().unwrap();
         let proxy = current_proxy(config).await;
         let client = get_client(proxy.as_deref()).await?;
         let headers = build_request_headers(config, task, None).await?;
 
         let mut head_status: Option<reqwest::StatusCode> = None;
-        match client.head(&task.url).headers(headers.clone()).send().await {
+        match send_request_with_timeout(client.head(&task.url).headers(headers.clone()), token).await {
             Ok(response) => {
                 if response.status().is_success() {
                     if let Some(len) = response
@@ -331,6 +406,7 @@ impl HTTPDownloader {
                         .and_then(|s| s.parse::<i64>().ok())
                     {
                         if len > 0 {
+                            validate_file_size(len).map_err(|e| format!("Invalid remote file size: {}", e))?;
                             return Ok(len);
                         }
                     }
@@ -339,17 +415,24 @@ impl HTTPDownloader {
                 }
             }
             Err(e) => {
+                if token.is_cancelled() {
+                    return Err("cancelled".into());
+                }
                 eprintln!("HEAD request failed for {}: {}", task.url, e);
             }
+        }
+
+        if token.is_cancelled() {
+            return Err("cancelled".into());
         }
 
         // HEAD 失败或缺少 Content-Length 时回退到 Range GET
         let mut range_headers = headers;
         range_headers.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
-        let response = client
-            .get(&task.url)
-            .headers(range_headers)
-            .send()
+        let response = send_request_with_timeout(
+            client.get(&task.url).headers(range_headers),
+            token,
+        )
             .await
             .map_err(|e| format!("HEAD failed: {}, GET fallback failed: {}", head_status.map(|s| s.to_string()).unwrap_or_else(|| "no content-length".to_string()), e))?;
 
@@ -363,6 +446,7 @@ impl HTTPDownloader {
                 .and_then(|(_, _, total)| total)
             {
                 if total > 0 {
+                    validate_file_size(total).map_err(|e| format!("Invalid remote file size: {}", e))?;
                     return Ok(total);
                 }
             }
@@ -375,6 +459,7 @@ impl HTTPDownloader {
                 .and_then(|s| s.parse::<i64>().ok())
             {
                 if len > 0 {
+                    validate_file_size(len).map_err(|e| format!("Invalid remote file size: {}", e))?;
                     return Ok(len);
                 }
             }
@@ -391,14 +476,22 @@ impl HTTPDownloader {
         task: &DownloadTask,
         headers: &HeaderMap,
         client: &Client,
+        token: &CancellationToken,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         let mut probe_headers = headers.clone();
         probe_headers.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
-        let response = client.get(&task.url).headers(probe_headers).send().await?;
+        let response = send_request_with_timeout(
+            client.get(&task.url).headers(probe_headers),
+            token,
+        )
+        .await?;
         let status = response.status();
         if status.as_u16() == 206 {
             Ok(true)
         } else if status.is_success() {
+            Ok(false)
+        } else if status.as_u16() == 416 {
+            // 空文件等场景下服务端会对 bytes=0-0 返回 416，回退为单连接全量下载
             Ok(false)
         } else {
             Err(format!("Range probe failed: {}", status).into())
@@ -473,11 +566,11 @@ impl HTTPDownloader {
         let client = get_client(proxy.as_deref()).await?;
         let headers = build_request_headers(&config, task, Some((start, current_end))).await?;
 
-        let response = client
-            .get(&task.url)
-            .headers(headers)
-            .send()
-            .await?;
+        let response = send_request_with_timeout(
+            client.get(&task.url).headers(headers),
+            &token,
+        )
+        .await?;
 
         let status = response.status();
         if status.as_u16() != 206 {
@@ -488,10 +581,19 @@ impl HTTPDownloader {
             .get(CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
             .ok_or("Missing Content-Range header in 206 response")?;
-        let (cr_start, _cr_end, _total) = parse_content_range(content_range)
+        let (cr_start, cr_end, total) = parse_content_range(content_range)
             .ok_or_else(|| format!("Invalid Content-Range header: {}", content_range))?;
         if cr_start != start {
             return Err(format!("Content-Range start mismatch: expected {}, got {}", start, cr_start).into());
+        }
+        if cr_end < cr_start {
+            return Err(format!("Invalid Content-Range: {}", content_range).into());
+        }
+        if let Some(total) = total {
+            if total <= 0 || total <= cr_end {
+                return Err(format!("Invalid Content-Range total: {}", content_range).into());
+            }
+            validate_file_size(total).map_err(|e| format!("Invalid remote file size: {}", e))?;
         }
 
         let last_read = Arc::new(RwLock::new(Instant::now()));
@@ -630,11 +732,11 @@ impl HTTPDownloader {
         let mut request_headers = headers;
         request_headers.remove(RANGE);
 
-        let response = client
-            .get(&task.url)
-            .headers(request_headers)
-            .send()
-            .await?;
+        let response = send_request_with_timeout(
+            client.get(&task.url).headers(request_headers),
+            &token,
+        )
+        .await?;
 
         if !response.status().is_success() {
             return Err(format!("Bad status: {}", response.status()).into());
@@ -706,12 +808,21 @@ impl HTTPDownloader {
                         _ = limiter.throttle(&config, bytes.len() as u64) => {}
                     }
 
+                    let bytes_len = bytes.len() as i64;
+                    if downloaded.saturating_add(bytes_len) > file_size {
+                        stop_watcher(&watcher_done, &watcher);
+                        return Err(format!(
+                            "response exceeded expected size: {}/{} bytes",
+                            downloaded.saturating_add(bytes_len),
+                            file_size
+                        ).into());
+                    }
                     if let Err(e) = file.write_all(&bytes).await {
                         stop_watcher(&watcher_done, &watcher);
                         return Err(e.into());
                     }
-                    downloaded += bytes.len() as i64;
-                    self.monitor.add_bytes(bytes.len() as i64).await;
+                    downloaded += bytes_len;
+                    self.monitor.add_bytes(bytes_len).await;
                 }
             }
         }
@@ -793,18 +904,24 @@ impl Default for BaseDownloader {
 impl Downloader for HTTPDownloader {
     async fn download(&mut self, task: &DownloadTask) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let config = self.base.config.as_ref().unwrap().clone();
+        validate_save_path(&task.save_path)?;
+        validate_http_url(&task.url)?;
         let token = config
             .read()
             .await
             .cancel_token
             .clone()
             .unwrap_or_else(CancellationToken::new);
+        if token.is_cancelled() {
+            return Err("cancelled".into());
+        }
         let (thread_count, chunk_size_mb) = {
             let cfg = config.read().await;
             (cfg.thread_count.max(1), cfg.chunk_size_mb.max(1))
         };
 
-        let file_size = self.get_file_size(task).await?;
+        let file_size = self.get_file_size(task, &token).await?;
+        validate_file_size(file_size)?;
 
         self.status = Some(DownloadStatus::new(file_size));
         self.monitor.set_total_bytes(file_size);
@@ -813,7 +930,7 @@ impl Downloader for HTTPDownloader {
         let client = get_client(proxy.as_deref()).await?;
         let headers = build_request_headers(&config, task, None).await?;
 
-        let supports_range = self.check_range_support(task, &headers, &client).await?;
+        let supports_range = self.check_range_support(task, &headers, &client, &token).await?;
         if !supports_range {
             eprintln!("Server does not support Range for {}, falling back to single connection download", task.url);
             return self
@@ -836,8 +953,11 @@ impl Downloader for HTTPDownloader {
             let _ = OpenOptions::new().write(true).open(&task.save_path).await?;
         }
 
-        let chunk_size = (chunk_size_mb * 1024 * 1024) as i64;
+        let chunk_size = (chunk_size_mb.saturating_mul(1024 * 1024)) as i64;
         let chunks = Self::create_chunks_for_gaps(file_size, chunk_size, thread_count, &existing_ranges);
+        if chunks.len() > MAX_CHUNKS {
+            return Err(format!("Too many chunks ({}), refusing to allocate", chunks.len()).into());
+        }
 
         if chunks.is_empty() {
             if let Ok(mut rs) = resume_state.lock() {
@@ -1003,6 +1123,7 @@ impl HTTPDownloader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
     fn test_parse_content_range() {
@@ -1031,5 +1152,53 @@ mod tests {
     fn test_merge_ranges() {
         let merged = merge_ranges(vec![(0, 9), (10, 19), (30, 39), (35, 45)]);
         assert_eq!(merged, vec![(0, 19), (30, 45)]);
+    }
+
+    #[test]
+    fn test_validate_proxy_url() {
+        assert_eq!(validate_proxy_url(" http://127.0.0.1:8080 ").unwrap(), "http://127.0.0.1:8080");
+        assert_eq!(validate_proxy_url("https://proxy.example.com:8443").unwrap(), "https://proxy.example.com:8443");
+        assert_eq!(validate_proxy_url("").unwrap(), "");
+        assert!(validate_proxy_url("file:///etc/passwd").is_err());
+        assert!(validate_proxy_url("ftp://proxy.example.com:21").is_err());
+        assert!(validate_proxy_url("http://").is_err());
+        assert!(validate_proxy_url("http://127.0.0.1:0").is_err());
+        assert!(validate_proxy_url("http://127.0.0.1:8080\r\nX: y").is_err());
+    }
+
+    #[test]
+    fn test_validate_http_url() {
+        assert_eq!(validate_http_url("http://example.com/a.bin").unwrap().scheme(), "http");
+        assert_eq!(validate_http_url("https://example.com/a.bin").unwrap().scheme(), "https");
+        assert!(validate_http_url("file:///etc/passwd").is_err());
+        assert!(validate_http_url("gopher://example.com/x").is_err());
+        assert!(validate_http_url("javascript:alert(1)").is_err());
+        assert!(validate_http_url("").is_err());
+        assert!(validate_http_url("http://").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_custom_headers_cannot_override_range() {
+        let task = DownloadTask {
+            url: "http://example.com/a.bin".to_string(),
+            save_path: "/tmp/a.bin".to_string(),
+            show_name: "a".to_string(),
+            id: "1".to_string(),
+            headers: HashMap::from([("Range".to_string(), "bytes=0-1".to_string())]),
+        };
+        let config = DownloadConfig::new(
+            vec![task.clone()],
+            1,
+            1,
+            None,
+            false,
+            None,
+            None,
+            UA.to_string(),
+            HashMap::from([("range".to_string(), "bytes=0-99".to_string())]),
+        );
+        let config = Arc::new(RwLock::new(config));
+        let headers = build_request_headers(&config, &task, Some((10, 20))).await.unwrap();
+        assert_eq!(headers.get(RANGE).unwrap().to_str().unwrap(), "bytes=10-20");
     }
 }

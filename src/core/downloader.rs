@@ -181,6 +181,8 @@ pub struct HSDownloader {
     pub completed_tasks: Arc<tokio::sync::Mutex<std::collections::HashSet<usize>>>,
     pub global_started: Arc<AtomicBool>,
     pub monitor: Arc<PerformanceMonitor>,
+    /// pause 请求标记：处理 pause 与 start 并发时的窗口竞态
+    pub pause_requested: Arc<AtomicBool>,
 }
 
 impl HSDownloader {
@@ -229,6 +231,7 @@ impl HSDownloader {
             completed_tasks: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
             global_started: Arc::new(AtomicBool::new(false)),
             monitor,
+            pause_requested: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -288,6 +291,10 @@ impl HSDownloader {
     }
 
     async fn start_run(&self, resume: bool, multiple: bool) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        // 已经 stop 的下载器不允许再次启动（处理 stop 与 spawn 的竞态）
+        if self.is_stopped().await {
+            return Ok(());
+        }
         if self.running.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return Err("downloader already running".into());
         }
@@ -295,6 +302,22 @@ impl HSDownloader {
         let token = tokio_util::sync::CancellationToken::new();
         *self.cancel_token.lock().await = Some(token.clone());
         self.config.write().await.cancel_token = Some(token.clone());
+
+        if resume {
+            self.pause_requested.store(false, Ordering::SeqCst);
+        } else if self.pause_requested.swap(false, Ordering::SeqCst) {
+            // pause 在任务真正启动前到达：立即取消本次启动
+            token.cancel();
+        }
+
+        // 再次检查 stopped/pause（上述步骤期间可能被并发调用插入）
+        if self.is_stopped().await || token.is_cancelled() {
+            *self.cancel_token.lock().await = None;
+            self.config.write().await.cancel_token = None;
+            self.running.store(false, Ordering::SeqCst);
+            self.run_notify.notify_waiters();
+            return Ok(());
+        }
 
         if !resume {
             self.started_tasks.lock().await.clear();
@@ -584,7 +607,7 @@ impl HSDownloader {
                             }
                         }
 
-                        delay = (delay * 2).min(max_retry_delay_ms);
+                        delay = delay.saturating_mul(2).min(max_retry_delay_ms);
                     }
                 }
             }
@@ -667,9 +690,23 @@ impl HSDownloader {
     }
 
     pub async fn pause_download(&self) {
-        let token = self.cancel_token.lock().await.clone();
-        if let Some(token) = token {
-            token.cancel();
+        self.pause_requested.store(true, Ordering::SeqCst);
+        // 处理 start_run 正在写入 cancel_token 的竞态窗口
+        for _ in 0..100 {
+            let token = self.cancel_token.lock().await.clone();
+            if let Some(token) = token {
+                token.cancel();
+                break;
+            }
+            if !self.running.load(Ordering::SeqCst) {
+                // 可能尚未启动；短暂等待让并发 start_run 观察到 pause_requested
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                if !self.running.load(Ordering::SeqCst) {
+                    break;
+                }
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
         }
         self.wait_until_stopped().await;
 
@@ -838,5 +875,43 @@ mod tests {
         let err: Box<dyn std::error::Error + Send + Sync> = "Some random error".into();
         let msg = HSDownloader::format_error(&err);
         assert_eq!(msg, "Some random error");
+    }
+
+    #[tokio::test]
+    async fn test_stopped_downloader_does_not_start() {
+        let task = DownloadTask {
+            url: "http://127.0.0.1:1/never.bin".to_string(),
+            save_path: "/tmp/tld_stopped_should_not_exist.bin".to_string(),
+            show_name: "test".to_string(),
+            id: "1".to_string(),
+            headers: HashMap::new(),
+        };
+        let config = DownloadConfig::new(
+            vec![task], 1, 1, None, false, None, None, UA.to_string(), HashMap::new()
+        );
+        let downloader = HSDownloader::new(config);
+        downloader.config.read().await.stopped.store(true, Ordering::SeqCst);
+        downloader.start_download().await.unwrap();
+        assert!(!downloader.is_running(), "stopped 下载器不应进入运行状态");
+        assert!(!std::path::Path::new("/tmp/tld_stopped_should_not_exist.bin").exists());
+    }
+
+    #[tokio::test]
+    async fn test_pause_requested_before_start_aborts_start() {
+        let task = DownloadTask {
+            url: "http://127.0.0.1:1/never.bin".to_string(),
+            save_path: "/tmp/tld_pause_should_not_exist.bin".to_string(),
+            show_name: "test".to_string(),
+            id: "1".to_string(),
+            headers: HashMap::new(),
+        };
+        let config = DownloadConfig::new(
+            vec![task], 1, 1, None, false, None, None, UA.to_string(), HashMap::new()
+        );
+        let downloader = HSDownloader::new(config);
+        downloader.pause_requested.store(true, Ordering::SeqCst);
+        downloader.start_download().await.unwrap();
+        assert!(!downloader.is_running());
+        assert!(!std::path::Path::new("/tmp/tld_pause_should_not_exist.bin").exists());
     }
 }

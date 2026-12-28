@@ -121,6 +121,10 @@ pub extern "C" fn Java_com_tthsd_TTHSDLibrary_startDownload<'local>(
         Some(s) => s,
         None => return -1,
     };
+    if tasks_str.len() > super::export::MAX_TASKS_JSON_BYTES {
+        eprintln!("任务数据过大: {} bytes", tasks_str.len());
+        return -1;
+    }
 
     let tasks_json_str = tasks_str;
 
@@ -132,11 +136,21 @@ pub extern "C" fn Java_com_tthsd_TTHSDLibrary_startDownload<'local>(
             return -1;
         }
     };
+    if let Err(e) = super::export::validate_tasks(&tasks) {
+        eprintln!("任务数据无效: {}", e);
+        return -1;
+    }
 
     // 获取回调 URL
     let cb_url = if use_callback_url != jni::sys::JNI_FALSE {
         match jstring_to_string(&mut env, &callback_url) {
-            Some(url) if !url.is_empty() => Some(url),
+            Some(url) if !url.is_empty() => {
+                if url.len() > super::export::MAX_CALLBACK_URL_LEN || url.chars().any(|c| c.is_control()) {
+                    eprintln!("回调 URL 无效");
+                    return -1;
+                }
+                Some(url)
+            }
             _ => return -1,
         }
     } else {
@@ -158,13 +172,14 @@ pub extern "C" fn Java_com_tthsd_TTHSDLibrary_startDownload<'local>(
     let downloader = Arc::new(HSDownloader::new(config));
 
     let downloader_id = {
-        let mut id = get_downloader_id().lock().unwrap();
-        *id += 1;
+        let mut id = super::export::lock_or_recover(get_downloader_id());
+        let next = id.wrapping_add(1);
+        *id = if next <= 0 { 1 } else { next };
         *id
     };
 
     {
-        let mut downloaders = get_downloaders().lock().unwrap();
+        let mut downloaders = super::export::lock_or_recover(get_downloaders());
         downloaders.insert(downloader_id, downloader.clone());
     }
 
@@ -190,6 +205,10 @@ pub extern "C" fn Java_com_tthsd_TTHSDLibrary_getDownloader<'local>(
         Some(s) => s,
         None => return -1,
     };
+    if tasks_str.len() > super::export::MAX_TASKS_JSON_BYTES {
+        eprintln!("任务数据过大: {} bytes", tasks_str.len());
+        return -1;
+    }
 
     let tasks_json_str = tasks_str;
 
@@ -197,10 +216,20 @@ pub extern "C" fn Java_com_tthsd_TTHSDLibrary_getDownloader<'local>(
         Ok(t) => t,
         Err(_) => return -1,
     };
+    if let Err(e) = super::export::validate_tasks(&tasks) {
+        eprintln!("任务数据无效: {}", e);
+        return -1;
+    }
 
     let cb_url = if use_callback_url != jni::sys::JNI_FALSE {
         match jstring_to_string(&mut env, &callback_url) {
-            Some(url) if !url.is_empty() => Some(url),
+            Some(url) if !url.is_empty() => {
+                if url.len() > super::export::MAX_CALLBACK_URL_LEN || url.chars().any(|c| c.is_control()) {
+                    eprintln!("回调 URL 无效");
+                    return -1;
+                }
+                Some(url)
+            }
             _ => return -1,
         }
     } else {
@@ -222,13 +251,14 @@ pub extern "C" fn Java_com_tthsd_TTHSDLibrary_getDownloader<'local>(
     let downloader = Arc::new(HSDownloader::new(config));
 
     let downloader_id = {
-        let mut id = get_downloader_id().lock().unwrap();
-        *id += 1;
+        let mut id = super::export::lock_or_recover(get_downloader_id());
+        let next = id.wrapping_add(1);
+        *id = if next <= 0 { 1 } else { next };
         *id
     };
 
     {
-        let mut downloaders = get_downloaders().lock().unwrap();
+        let mut downloaders = super::export::lock_or_recover(get_downloaders());
         downloaders.insert(downloader_id, downloader);
     }
 
@@ -243,9 +273,10 @@ pub extern "C" fn Java_com_tthsd_TTHSDLibrary_startDownloadById<'local>(
     _class: JClass,
     id: jint,
 ) -> jint {
-    let downloaders = get_downloaders().lock().unwrap();
-    let downloader = downloaders.get(&id).cloned();
-    drop(downloaders);
+    let downloader = {
+        let downloaders = super::export::lock_or_recover(get_downloaders());
+        downloaders.get(&id).cloned()
+    };
 
     match downloader {
         Some(d) => {
@@ -264,9 +295,10 @@ pub extern "C" fn Java_com_tthsd_TTHSDLibrary_startMultipleDownloadsById<'local>
     _class: JClass,
     id: jint,
 ) -> jint {
-    let downloaders = get_downloaders().lock().unwrap();
-    let downloader = downloaders.get(&id).cloned();
-    drop(downloaders);
+    let downloader = {
+        let downloaders = super::export::lock_or_recover(get_downloaders());
+        downloaders.get(&id).cloned()
+    };
 
     match downloader {
         Some(d) => {
@@ -285,9 +317,10 @@ pub extern "C" fn Java_com_tthsd_TTHSDLibrary_pauseDownload<'local>(
     _class: JClass,
     id: jint,
 ) -> jint {
-    let downloaders = get_downloaders().lock().unwrap();
-    let downloader = downloaders.get(&id).cloned();
-    drop(downloaders);
+    let downloader = {
+        let downloaders = super::export::lock_or_recover(get_downloaders());
+        downloaders.get(&id).cloned()
+    };
 
     match downloader {
         Some(d) => {
@@ -310,9 +343,10 @@ pub extern "C" fn Java_com_tthsd_TTHSDLibrary_resumeDownload<'local>(
     _class: JClass,
     id: jint,
 ) -> jint {
-    let downloaders = get_downloaders().lock().unwrap();
-    let downloader = downloaders.get(&id).cloned();
-    drop(downloaders);
+    let downloader = {
+        let downloaders = super::export::lock_or_recover(get_downloaders());
+        downloaders.get(&id).cloned()
+    };
 
     match downloader {
         Some(d) => {
@@ -336,9 +370,10 @@ pub extern "C" fn Java_com_tthsd_TTHSDLibrary_stopDownload<'local>(
     _class: JClass,
     id: jint,
 ) -> jint {
-    let mut downloaders = get_downloaders().lock().unwrap();
-    let downloader = downloaders.remove(&id);
-    drop(downloaders);
+    let downloader = {
+        let mut downloaders = super::export::lock_or_recover(get_downloaders());
+        downloaders.remove(&id)
+    };
 
     match downloader {
         Some(d) => {

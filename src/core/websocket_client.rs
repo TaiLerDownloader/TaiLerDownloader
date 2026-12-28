@@ -66,6 +66,7 @@ impl WebSocketClient {
 
         let ws_url = Self::normalize_websocket_url(&self.url);
         if ws_url.is_empty() {
+            eprintln!("WebSocket 回调地址无效，已忽略: {}", self.url);
             return;
         }
 
@@ -85,17 +86,32 @@ impl WebSocketClient {
     }
 
     fn normalize_websocket_url(raw: &str) -> String {
-        let mut ws_url = raw.trim().to_string();
-        if ws_url.is_empty() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(|c| c.is_control()) {
             return String::new();
         }
 
-        if ws_url.starts_with("http://") {
-            ws_url = format!("ws://{}", &ws_url[7..]);
-        } else if ws_url.starts_with("https://") {
-            ws_url = format!("wss://{}", &ws_url[8..]);
+        let ws_url = if let Some(rest) = trimmed.strip_prefix("http://") {
+            format!("ws://{}", rest)
+        } else if let Some(rest) = trimmed.strip_prefix("https://") {
+            format!("wss://{}", rest)
+        } else {
+            trimmed.to_string()
+        };
+
+        // 仅允许 ws/wss 且必须包含主机名，拒绝 file:// 等危险 scheme
+        let parsed = match url::Url::parse(&ws_url) {
+            Ok(u) => u,
+            Err(_) => return String::new(),
+        };
+        if !matches!(parsed.scheme(), "ws" | "wss") {
+            return String::new();
+        }
+        if parsed.host_str().map(|h| h.is_empty()).unwrap_or(true) {
+            return String::new();
         }
 
+        let mut ws_url = ws_url;
         if !ws_url.ends_with('/') {
             ws_url.push('/');
         }
@@ -154,7 +170,9 @@ impl WebSocketClient {
         let conn = conn_guard.as_mut().ok_or("websocket not connected")?;
 
         let message = Message::Text(String::from_utf8(payload)?.into());
-        conn.send(message).await?;
+        tokio::time::timeout(Duration::from_secs(10), conn.send(message))
+            .await
+            .map_err(|_| "websocket write timeout")??;
 
         Ok(())
     }
@@ -228,5 +246,26 @@ impl Clone for WebSocketClient {
             done: self.done.clone(),
             close_once: self.close_once.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_websocket_url_valid() {
+        assert_eq!(WebSocketClient::normalize_websocket_url("ws://127.0.0.1:9000"), "ws://127.0.0.1:9000/websocket");
+        assert_eq!(WebSocketClient::normalize_websocket_url("https://example.com/cb"), "wss://example.com/cb/websocket");
+        assert_eq!(WebSocketClient::normalize_websocket_url(" http://example.com "), "ws://example.com/websocket");
+    }
+
+    #[test]
+    fn test_normalize_websocket_url_rejects_dangerous_schemes() {
+        assert!(WebSocketClient::normalize_websocket_url("").is_empty());
+        assert!(WebSocketClient::normalize_websocket_url("file:///etc/passwd").is_empty());
+        assert!(WebSocketClient::normalize_websocket_url("gopher://example.com/x").is_empty());
+        assert!(WebSocketClient::normalize_websocket_url("ws://").is_empty());
+        assert!(WebSocketClient::normalize_websocket_url("ws://example.com/a\r\nb").is_empty());
     }
 }

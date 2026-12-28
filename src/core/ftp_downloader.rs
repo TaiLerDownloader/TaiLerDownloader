@@ -1,14 +1,15 @@
 #![cfg(feature = "ftp")]
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::io::Write;
+use std::net::{SocketAddr, ToSocketAddrs};
 use tokio::sync::RwLock;
 
 use super::downloader_interface::{Downloader, BaseDownloader};
 use super::downloader::{DownloadTask, DownloadConfig};
 use super::performance_monitor::PerformanceMonitor;
-use super::file_utils::create_download_file_sync;
+use super::file_utils::{create_download_file_sync, validate_file_size, validate_save_path};
 #[allow(unused_imports)]
 use suppaftp::FtpStream;
 #[allow(unused_imports)]
@@ -41,10 +42,25 @@ impl FTPDownloader {
         let parsed = url::Url::parse(url)
             .map_err(|e| format!("Invalid FTP URL: {}", e))?;
 
+        // 当前构建未启用 FTP over TLS，拒绝 ftps:// 以避免把凭据明文发送到网络中
+        match parsed.scheme() {
+            "ftp" => {}
+            "ftps" => {
+                return Err("FTPS is not supported in this build; refusing to send credentials over plaintext FTP".into())
+            }
+            other => return Err(format!("Invalid FTP URL scheme '{}'", other).into()),
+        }
+
         let host = parsed.host_str()
-            .ok_or("FTP URL missing host")?
-            .to_string();
+            .ok_or("FTP URL missing host")?;
+        if host.is_empty() {
+            return Err("FTP URL missing host".into());
+        }
         let port = parsed.port().unwrap_or(21);
+        if port == 0 {
+            return Err("Invalid FTP port".into());
+        }
+        let host_owned = host.to_string();
         let path = parsed.path().to_string();
         let username = if parsed.username().is_empty() {
             "anonymous".to_string()
@@ -53,7 +69,14 @@ impl FTPDownloader {
         };
         let password = parsed.password().unwrap_or("anonymous@").to_string();
 
-        Ok((format!("{}:{}", host, port), path, username, password))
+        Ok((format!("{}:{}", host_owned, port), path, username, password))
+    }
+
+    fn resolve_addr(addr: &str) -> Result<SocketAddr, String> {
+        addr.to_socket_addrs()
+            .map_err(|e| format!("FTP address resolution failed ({}): {}", addr, e))?
+            .next()
+            .ok_or_else(|| format!("FTP address resolution failed ({}): no address", addr))
     }
 }
 
@@ -62,6 +85,7 @@ impl Downloader for FTPDownloader {
     async fn download(&mut self, task: &DownloadTask) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let (addr, path, username, password) = Self::parse_ftp_url(&task.url)?;
         let save_path = task.save_path.clone();
+        validate_save_path(&save_path)?;
         let monitor = self.monitor.clone();
         let config = self.base.config.as_ref().unwrap().clone();
         let token = config
@@ -78,9 +102,20 @@ impl Downloader for FTPDownloader {
         let result = tokio::task::spawn_blocking(move || -> Result<(i64, f64), String> {
             use suppaftp::FtpStream;
 
-            // Establish connection
-            let mut ftp = FtpStream::connect(&addr)
+            let socket_addr = Self::resolve_addr(&addr)?;
+            let stream = std::net::TcpStream::connect_timeout(&socket_addr, Duration::from_secs(15))
                 .map_err(|e| format!("FTP connection failed: {}", e))?;
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+            let mut ftp = FtpStream::connect_with_stream(stream)
+                .map_err(|e| format!("FTP connection failed: {}", e))?;
+            ftp = ftp.passive_stream_builder(|data_addr| {
+                let stream = std::net::TcpStream::connect_timeout(&data_addr, Duration::from_secs(15))
+                    .map_err(suppaftp::FtpError::ConnectionError)?;
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                Ok(stream)
+            });
 
             // Login
             ftp.login(&username, &password)
@@ -91,8 +126,12 @@ impl Downloader for FTPDownloader {
                 .map_err(|e| format!("Failed to set binary mode: {}", e))?;
 
             // Get file size
-            let file_size = ftp.size(&path)
-                .map_err(|e| format!("Failed to get file size: {}", e))? as i64;
+            let file_size_usize = ftp.size(&path)
+                .map_err(|e| format!("Failed to get file size: {}", e))?;
+            let file_size = i64::try_from(file_size_usize)
+                .map_err(|_| format!("FTP file size too large: {}", file_size_usize))?;
+            validate_file_size(file_size)
+                .map_err(|e| format!("Invalid FTP file size: {}", e))?;
 
             eprintln!("FTP file size: {} bytes ({:.2} MB)",
                 file_size, file_size as f64 / 1024.0 / 1024.0);
@@ -117,6 +156,13 @@ impl Downloader for FTPDownloader {
                         .map_err(|e| suppaftp::FtpError::ConnectionError(e))?;
                     if n == 0 {
                         break;
+                    }
+
+                    if total.saturating_add(n as i64) > file_size {
+                        return Err(suppaftp::FtpError::ConnectionError(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "FTP response exceeded expected file size",
+                        )));
                     }
 
                     file.write_all(&buf[..n])
@@ -183,5 +229,25 @@ impl Default for FTPDownloader {
             base: BaseDownloader::new(),
             monitor: Arc::new(PerformanceMonitor::new()),
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_ftp_url_valid() {
+        let (addr, path, user, pass) = FTPDownloader::parse_ftp_url("ftp://user:pw@example.com:2121/dir/a.bin").unwrap();
+        assert_eq!(addr, "example.com:2121");
+        assert_eq!(path, "/dir/a.bin");
+        assert_eq!(user, "user");
+        assert_eq!(pass, "pw");
+    }
+
+    #[test]
+    fn test_parse_ftp_url_rejects_ftps_and_other_schemes() {
+        assert!(FTPDownloader::parse_ftp_url("ftps://example.com/a.bin").is_err());
+        assert!(FTPDownloader::parse_ftp_url("http://example.com/a.bin").is_err());
+        assert!(FTPDownloader::parse_ftp_url("ftp://").is_err());
     }
 }

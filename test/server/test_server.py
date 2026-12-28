@@ -335,6 +335,25 @@ class RangeRequestHandler(BaseHTTPRequestHandler):
         if path == "/stall":
             self._serve_stall(head_only=True)
             return
+        if path.startswith("/huge/"):
+            # 声明 5GiB 的远端文件大小，用于验证程序在创建文件前拒绝超限文件
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(5 * 1024 * 1024 * 1024))
+            self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
+            return
+        if path.startswith("/oversize/"):
+            # HEAD 声明 1024 字节，但 GET 实际返回 4096 字节
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", "1024")
+            self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
+            return
+        if path == "/slowheaders":
+            self.server.stop_event.wait(30)
+            return
 
         ignore_range = False
         extra_headers = None
@@ -372,6 +391,52 @@ class RangeRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/stall":
             self._serve_stall(head_only=False)
+            return
+        if path == "/slowheaders":
+            self.server.stop_event.wait(30)
+            return
+        if path == "/huge_meta4.meta4":
+            # 远大于 Metalink 描述文件上限的响应体，验证服务端不会无限读取
+            size = 5 * 1024 * 1024
+            self.send_response(200)
+            self.send_header("Content-Type", "application/metalink4+xml")
+            self.send_header("Content-Length", str(size))
+            self.end_headers()
+            chunk = b" " * 65536
+            try:
+                for _ in range(size // len(chunk)):
+                    self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if path.startswith("/huge/"):
+            total = 5 * 1024 * 1024 * 1024
+            if self.headers.get("Range"):
+                self.send_response(206)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", "1")
+                self.send_header("Content-Range", f"bytes 0-0/{total}")
+                self.end_headers()
+                try:
+                    self.wfile.write(b"\0")
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(total))
+                self.end_headers()
+            return
+        if path.startswith("/oversize/"):
+            data = b"X" * 4096
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
             return
 
         ignore_range = False

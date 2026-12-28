@@ -59,24 +59,43 @@ impl SocketClient {
     /// 解析 socket 目标地址，兼容 `host:port` 与 `http(s)://host:port/path` 形式
     fn parse_address(raw: &str) -> Option<String> {
         let raw = raw.trim();
-        if raw.is_empty() {
+        if raw.is_empty() || raw.len() > 2048 || raw.chars().any(|c| c.is_control()) {
             return None;
         }
         if raw.contains("://") {
             let url = url::Url::parse(raw).ok()?;
+            if !matches!(url.scheme(), "http" | "https" | "ws" | "wss") {
+                return None;
+            }
             let host = url.host_str()?;
+            if host.is_empty() {
+                return None;
+            }
             let default_port = match url.scheme() {
                 "https" | "wss" => 443,
                 _ => 80,
             };
             let port = url.port().unwrap_or(default_port);
+            if port == 0 {
+                return None;
+            }
             return Some(format!("{}:{}", host, port));
         }
-        if raw.parse::<std::net::SocketAddr>().is_ok() || raw.rsplit_once(':').is_some() {
-            Some(raw.to_string())
-        } else {
-            None
+        if let Ok(sock_addr) = raw.parse::<std::net::SocketAddr>() {
+            if sock_addr.port() == 0 {
+                return None;
+            }
+            return Some(sock_addr.to_string());
         }
+        let (host, port_str) = raw.rsplit_once(':')?;
+        if host.is_empty() || host.contains(':') || host.chars().any(|c| c.is_whitespace()) {
+            return None;
+        }
+        let port: u16 = port_str.parse().ok()?;
+        if port == 0 {
+            return None;
+        }
+        Some(format!("{}:{}", host, port))
     }
 
     async fn connect(&self) {
@@ -231,5 +250,30 @@ impl Clone for SocketClient {
             done: self.done.clone(),
             close_once: self.close_once.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_address_valid() {
+        assert_eq!(SocketClient::parse_address("127.0.0.1:9000").as_deref(), Some("127.0.0.1:9000"));
+        assert_eq!(SocketClient::parse_address("http://127.0.0.1:9000/cb").as_deref(), Some("127.0.0.1:9000"));
+        assert_eq!(SocketClient::parse_address("https://example.com/cb").as_deref(), Some("example.com:443"));
+        assert_eq!(SocketClient::parse_address("localhost:8080").as_deref(), Some("localhost:8080"));
+    }
+
+    #[test]
+    fn test_parse_address_rejects_invalid() {
+        assert!(SocketClient::parse_address("").is_none());
+        assert!(SocketClient::parse_address("file:///etc/passwd").is_none());
+        assert!(SocketClient::parse_address("gopher://example.com:70").is_none());
+        assert!(SocketClient::parse_address("host:notaport").is_none());
+        assert!(SocketClient::parse_address("host:0").is_none());
+        assert!(SocketClient::parse_address("host:99999").is_none());
+        assert!(SocketClient::parse_address("no-port").is_none());
+        assert!(SocketClient::parse_address("host:80\r\nextra").is_none());
     }
 }

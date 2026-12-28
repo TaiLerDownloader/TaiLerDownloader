@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tokio::sync::RwLock;
 use super::downloader::{DownloadConfig, Event, EventType, ProgressCallback};
 #[cfg(feature = "websocket")]
@@ -28,9 +29,14 @@ struct DispatchItem {
     stopped: Arc<AtomicBool>,
 }
 
-static DISPATCHER: once_cell::sync::Lazy<std::sync::mpsc::Sender<DispatchItem>> =
+/// 事件队列上限，防止回调阻塞时事件无限堆积占用内存
+const MAX_PENDING_EVENTS: usize = 65536;
+/// 远程回调单次发送等待上限，避免慢连接永久阻塞分发线程
+const REMOTE_SEND_TIMEOUT: Duration = Duration::from_secs(15);
+
+static DISPATCHER: once_cell::sync::Lazy<std::sync::mpsc::SyncSender<DispatchItem>> =
     once_cell::sync::Lazy::new(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<DispatchItem>();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<DispatchItem>(MAX_PENDING_EVENTS);
         std::thread::Builder::new()
             .name("tld-callback-dispatch".to_string())
             .spawn(move || {
@@ -73,11 +79,13 @@ fn dispatch_item(item: DispatchItem) {
             let data = item.data.clone();
             let stopped = item.stopped.clone();
             let _ = super::export::runtime_handle().block_on(async move {
-                if stopped.load(Ordering::SeqCst) {
-                    return;
-                }
-                let client = client.lock().await;
-                client.send_message(event, data).await;
+                let _ = tokio::time::timeout(REMOTE_SEND_TIMEOUT, async {
+                    if stopped.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let client = client.lock().await;
+                    client.send_message(event, data).await;
+                }).await;
             });
             is_called = true;
         }
@@ -92,11 +100,13 @@ fn dispatch_item(item: DispatchItem) {
             let data = item.data.clone();
             let stopped = item.stopped.clone();
             let _ = super::export::runtime_handle().block_on(async move {
-                if stopped.load(Ordering::SeqCst) {
-                    return;
-                }
-                let client = client.lock().await;
-                client.send_message(event, data).await;
+                let _ = tokio::time::timeout(REMOTE_SEND_TIMEOUT, async {
+                    if stopped.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let client = client.lock().await;
+                    client.send_message(event, data).await;
+                }).await;
             });
             is_called = true;
         }
@@ -105,7 +115,7 @@ fn dispatch_item(item: DispatchItem) {
     if !is_called {
         let silent = matches!(item.event.event_type, EventType::Update | EventType::Msg);
         if !silent {
-            let _lock = STDERR_LOCK.lock().unwrap();
+            let _lock = STDERR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             eprintln!("警告: 没有回调函数 (event {:?}, data {:?})", item.event.name, item.data);
         }
     }
@@ -143,7 +153,20 @@ pub async fn send_message(
         stopped,
     };
 
-    let _ = DISPATCHER.send(item);
+    match DISPATCHER.try_send(item) {
+        Ok(()) => {}
+        Err(std::sync::mpsc::TrySendError::Full(item)) => {
+            // 队列满时丢弃高频进度/提示事件；关键事件记录告警
+            if !matches!(item.event.event_type, EventType::Update | EventType::Msg) {
+                let _lock = STDERR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                eprintln!("警告: 事件队列已满，丢弃事件 {:?}", item.event.event_type);
+            }
+        }
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+            let _lock = STDERR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            eprintln!("警告: 事件分发线程已退出，丢弃事件");
+        }
+    }
 
     Ok(())
 }

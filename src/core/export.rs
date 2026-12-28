@@ -1,8 +1,21 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use super::downloader::{HSDownloader, DownloadTask, DownloadConfig, Event, EventType, UA};
 use super::send_message::send_message;
 use super::license_output::output_license_once;
+
+/// FFI 输入边界上限，避免超大/异常输入造成无界内存分配
+pub(crate) const MAX_TASKS: usize = 10_000;
+pub(crate) const MAX_TASKS_JSON_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_HEADERS_JSON_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_URL_LEN: usize = 8192;
+pub(crate) const MAX_SHOW_NAME_LEN: usize = 1024;
+pub(crate) const MAX_TASK_ID_LEN: usize = 256;
+pub(crate) const MAX_HEADER_COUNT: usize = 128;
+pub(crate) const MAX_HEADER_NAME_LEN: usize = 256;
+pub(crate) const MAX_HEADER_VALUE_LEN: usize = 8192;
+pub(crate) const MAX_USER_AGENT_LEN: usize = 1024;
+pub(crate) const MAX_CALLBACK_URL_LEN: usize = 2048;
 
 lazy_static::lazy_static! {
     static ref RUNTIME: tokio::runtime::Runtime = tokio::runtime::Builder::new_multi_thread()
@@ -34,6 +47,11 @@ where
     }
 }
 
+/// 获取全局锁，锁中毒时恢复内部数据，避免 FFI 边界 panic
+pub(crate) fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn get_downloaders() -> &'static Mutex<HashMap<i32, Arc<HSDownloader>>> {
     static DOWNLOADERS: once_cell::sync::Lazy<Mutex<HashMap<i32, Arc<HSDownloader>>>> =
         once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
@@ -46,15 +64,114 @@ fn get_downloader_id() -> &'static Mutex<i32> {
     &DOWNLOADER_ID
 }
 
-fn read_c_string(ptr: *const i8) -> Option<String> {
+/// 读取带长度上限的 C 字符串；返回 Ok(None) 表示空字符串/空指针，Err 表示非法输入。
+pub(crate) fn read_c_string_bounded(ptr: *const i8, max_len: usize) -> Result<Option<String>, String> {
     if ptr.is_null() {
-        return None;
+        return Ok(None);
     }
     let c_str = unsafe { std::ffi::CStr::from_ptr(ptr as *const u8 as *const std::ffi::c_char) };
-    match c_str.to_str() {
-        Ok(s) if !s.is_empty() => Some(s.to_string()),
-        _ => None,
+    let s = c_str.to_str().map_err(|_| "invalid UTF-8 string".to_string())?;
+    if s.len() > max_len {
+        return Err(format!("string too long ({} bytes, max {})", s.len(), max_len));
     }
+    if s.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(s.to_string()))
+}
+
+pub(crate) fn validate_tasks(tasks: &[DownloadTask]) -> Result<(), String> {
+    if tasks.is_empty() {
+        return Err("task list is empty".to_string());
+    }
+    if tasks.len() > MAX_TASKS {
+        return Err(format!("too many tasks ({} > {})", tasks.len(), MAX_TASKS));
+    }
+    for (idx, task) in tasks.iter().enumerate() {
+        if task.url.trim().is_empty() || task.url.len() > MAX_URL_LEN || task.url.chars().any(|c| c.is_control()) {
+            return Err(format!("task[{}] has invalid URL", idx));
+        }
+        super::file_utils::validate_save_path(&task.save_path)
+            .map_err(|e| format!("task[{}] {}", idx, e))?;
+        if task.show_name.len() > MAX_SHOW_NAME_LEN || task.show_name.contains('\0') {
+            return Err(format!("task[{}] has invalid show_name", idx));
+        }
+        if task.id.len() > MAX_TASK_ID_LEN || task.id.contains('\0') {
+            return Err(format!("task[{}] has invalid id", idx));
+        }
+        validate_headers(&task.headers)
+            .map_err(|e| format!("task[{}] {}", idx, e))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_headers(headers: &HashMap<String, String>) -> Result<(), String> {
+    if headers.len() > MAX_HEADER_COUNT {
+        return Err(format!("too many headers ({} > {})", headers.len(), MAX_HEADER_COUNT));
+    }
+    for (name, value) in headers {
+        if name.is_empty() || name.len() > MAX_HEADER_NAME_LEN || value.len() > MAX_HEADER_VALUE_LEN {
+            return Err("header name/value is empty or too long".to_string());
+        }
+        if name.parse::<http::header::HeaderName>().is_err() {
+            return Err(format!("invalid header name: {:?}", name));
+        }
+        if value.parse::<http::header::HeaderValue>().is_err() {
+            return Err(format!("invalid header value for {:?}", name));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_user_agent(user_agent: &str) -> Result<(), String> {
+    if user_agent.len() > MAX_USER_AGENT_LEN || user_agent.chars().any(|c| c.is_control()) {
+        return Err("invalid user_agent".to_string());
+    }
+    Ok(())
+}
+
+fn parse_tasks_json(tasks_data: *const i8) -> Result<Vec<DownloadTask>, String> {
+    if tasks_data.is_null() {
+        return Err("tasks_data is null".to_string());
+    }
+    let tasks_json = read_c_string_bounded(tasks_data, MAX_TASKS_JSON_BYTES)?
+        .ok_or_else(|| "tasks_data is empty".to_string())?;
+    let tasks: Vec<DownloadTask> = serde_json::from_str(&tasks_json)
+        .map_err(|e| format!("解析任务数据失败: {:?}", e))?;
+    validate_tasks(&tasks)?;
+    Ok(tasks)
+}
+
+fn parse_headers_json(headers_json: *const i8) -> Result<HashMap<String, String>, String> {
+    if headers_json.is_null() {
+        return Ok(HashMap::new());
+    }
+    let headers_str = match read_c_string_bounded(headers_json, MAX_HEADERS_JSON_BYTES)? {
+        Some(s) => s,
+        None => return Ok(HashMap::new()),
+    };
+    let headers: HashMap<String, String> = serde_json::from_str(&headers_str)
+        .map_err(|e| format!("解析 headers 数据失败: {:?}", e))?;
+    validate_headers(&headers)?;
+    Ok(headers)
+}
+
+fn create_downloader_from_config(config: DownloadConfig) -> (i32, Arc<HSDownloader>) {
+    let downloader = Arc::new(HSDownloader::new(config));
+
+    let downloader_id = {
+        let mut id = lock_or_recover(get_downloader_id());
+        let next = id.wrapping_add(1);
+        *id = if next <= 0 { 1 } else { next };
+        *id
+    };
+
+    {
+        let mut downloaders = lock_or_recover(get_downloaders());
+        downloaders.insert(downloader_id, downloader.clone());
+    }
+
+    (downloader_id, downloader)
 }
 
 fn normalize_thread_count(thread_count: i32) -> usize {
@@ -124,24 +241,21 @@ pub extern "C" fn start_download(
         return -1;
     }
 
-    let tasks_str = unsafe { std::ffi::CStr::from_ptr(tasks_data as *const u8 as *const std::ffi::c_char) };
-    let tasks_json = match tasks_str.to_str() {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("转换任务数据失败: {:?}", e);
-            return -1;
-        }
-    };
-
-    let tasks: Vec<DownloadTask> = match serde_json::from_str(tasks_json) {
+    let tasks = match parse_tasks_json(tasks_data) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("解析任务数据失败: {:?}", e);
+            eprintln!("任务数据无效: {}", e);
             return -1;
         }
     };
 
-    let callback_url = read_c_string(remote_callback_url);
+    let callback_url = match read_c_string_bounded(remote_callback_url, MAX_CALLBACK_URL_LEN) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("remote_callback_url 无效: {}", e);
+            return -1;
+        }
+    };
 
     let use_socket_val = if !use_socket.is_null() {
         Some(unsafe { *use_socket })
@@ -163,19 +277,28 @@ pub extern "C" fn start_download(
         None
     };
 
-    let global_headers = if !headers_json.is_null() {
-        let headers_str = unsafe { std::ffi::CStr::from_ptr(headers_json as *const u8 as *const std::ffi::c_char) };
-        match headers_str.to_str() {
-            Ok(s) if !s.is_empty() => {
-                serde_json::from_str::<std::collections::HashMap<String, String>>(s).unwrap_or_default()
-            }
-            _ => std::collections::HashMap::new(),
+    let global_headers = match parse_headers_json(headers_json) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("headers 数据无效: {}", e);
+            return -1;
         }
-    } else {
-        std::collections::HashMap::new()
     };
 
-    let ua = read_c_string(user_agent).unwrap_or_else(|| UA.to_string());
+    let ua = match read_c_string_bounded(user_agent, MAX_USER_AGENT_LEN) {
+        Ok(Some(ua)) => {
+            if let Err(e) = validate_user_agent(&ua) {
+                eprintln!("user_agent 无效: {}", e);
+                return -1;
+            }
+            ua
+        }
+        Ok(None) => UA.to_string(),
+        Err(e) => {
+            eprintln!("user_agent 无效: {}", e);
+            return -1;
+        }
+    };
 
     let config = DownloadConfig::new(
         tasks,
@@ -189,21 +312,8 @@ pub extern "C" fn start_download(
         global_headers,
     );
 
-    let downloader = Arc::new(HSDownloader::new(config));
-
-    let downloader_id = {
-        let mut id = get_downloader_id().lock().unwrap();
-        *id += 1;
-        *id
-    };
-
-    {
-        let mut downloaders = get_downloaders().lock().unwrap();
-        downloaders.insert(downloader_id, downloader.clone());
-    }
-
+    let (downloader_id, downloader) = create_downloader_from_config(config);
     spawn_run(downloader, is_multiple_val);
-
     downloader_id
 }
 
@@ -226,18 +336,21 @@ pub extern "C" fn get_downloader(
         return -1;
     }
 
-    let tasks_str = unsafe { std::ffi::CStr::from_ptr(tasks_data as *const u8 as *const std::ffi::c_char) };
-    let tasks_json = match tasks_str.to_str() {
-        Ok(s) => s,
-        Err(_) => return -1,
-    };
-
-    let tasks: Vec<DownloadTask> = match serde_json::from_str(tasks_json) {
+    let tasks = match parse_tasks_json(tasks_data) {
         Ok(t) => t,
-        Err(_) => return -1,
+        Err(e) => {
+            eprintln!("任务数据无效: {}", e);
+            return -1;
+        }
     };
 
-    let callback_url = read_c_string(remote_callback_url);
+    let callback_url = match read_c_string_bounded(remote_callback_url, MAX_CALLBACK_URL_LEN) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("remote_callback_url 无效: {}", e);
+            return -1;
+        }
+    };
 
     let use_socket_val = if !use_socket.is_null() {
         Some(unsafe { *use_socket })
@@ -253,19 +366,28 @@ pub extern "C" fn get_downloader(
         None
     };
 
-    let global_headers = if !headers_json.is_null() {
-        let headers_str = unsafe { std::ffi::CStr::from_ptr(headers_json as *const u8 as *const std::ffi::c_char) };
-        match headers_str.to_str() {
-            Ok(s) if !s.is_empty() => {
-                serde_json::from_str::<std::collections::HashMap<String, String>>(s).unwrap_or_default()
-            }
-            _ => std::collections::HashMap::new(),
+    let global_headers = match parse_headers_json(headers_json) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("headers 数据无效: {}", e);
+            return -1;
         }
-    } else {
-        std::collections::HashMap::new()
     };
 
-    let ua = read_c_string(user_agent).unwrap_or_else(|| UA.to_string());
+    let ua = match read_c_string_bounded(user_agent, MAX_USER_AGENT_LEN) {
+        Ok(Some(ua)) => {
+            if let Err(e) = validate_user_agent(&ua) {
+                eprintln!("user_agent 无效: {}", e);
+                return -1;
+            }
+            ua
+        }
+        Ok(None) => UA.to_string(),
+        Err(e) => {
+            eprintln!("user_agent 无效: {}", e);
+            return -1;
+        }
+    };
 
     let config = DownloadConfig::new(
         tasks,
@@ -279,29 +401,17 @@ pub extern "C" fn get_downloader(
         global_headers,
     );
 
-    let downloader = Arc::new(HSDownloader::new(config));
-
-    let downloader_id = {
-        let mut id = get_downloader_id().lock().unwrap();
-        *id += 1;
-        *id
-    };
-
-    {
-        let mut downloaders = get_downloaders().lock().unwrap();
-        downloaders.insert(downloader_id, downloader);
-    }
-
-    downloader_id
+    create_downloader_from_config(config).0
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn start_download_id(id: i32) -> i32 {
     output_license_once();
 
-    let downloaders = get_downloaders().lock().unwrap();
-    let downloader = downloaders.get(&id).cloned();
-    drop(downloaders);
+    let downloader = {
+        let downloaders = lock_or_recover(get_downloaders());
+        downloaders.get(&id).cloned()
+    };
 
     match downloader {
         Some(d) => {
@@ -316,9 +426,10 @@ pub extern "C" fn start_download_id(id: i32) -> i32 {
 pub extern "C" fn start_multiple_downloads_id(id: i32) -> i32 {
     output_license_once();
 
-    let downloaders = get_downloaders().lock().unwrap();
-    let downloader = downloaders.get(&id).cloned();
-    drop(downloaders);
+    let downloader = {
+        let downloaders = lock_or_recover(get_downloaders());
+        downloaders.get(&id).cloned()
+    };
 
     match downloader {
         Some(d) => {
@@ -333,9 +444,10 @@ pub extern "C" fn start_multiple_downloads_id(id: i32) -> i32 {
 pub extern "C" fn pause_download(id: i32) -> i32 {
     output_license_once();
 
-    let downloaders = get_downloaders().lock().unwrap();
-    let downloader = downloaders.get(&id).cloned();
-    drop(downloaders);
+    let downloader = {
+        let downloaders = lock_or_recover(get_downloaders());
+        downloaders.get(&id).cloned()
+    };
 
     match downloader {
         Some(d) => {
@@ -355,9 +467,10 @@ pub extern "C" fn pause_download(id: i32) -> i32 {
 pub extern "C" fn resume_download(id: i32) -> i32 {
     output_license_once();
 
-    let downloaders = get_downloaders().lock().unwrap();
-    let downloader = downloaders.get(&id).cloned();
-    drop(downloaders);
+    let downloader = {
+        let downloaders = lock_or_recover(get_downloaders());
+        downloaders.get(&id).cloned()
+    };
 
     match downloader {
         Some(d) => {
@@ -377,9 +490,10 @@ pub extern "C" fn resume_download(id: i32) -> i32 {
 pub extern "C" fn stop_download(id: i32) -> i32 {
     output_license_once();
 
-    let mut downloaders = get_downloaders().lock().unwrap();
-    let downloader = downloaders.remove(&id);
-    drop(downloaders);
+    let downloader = {
+        let mut downloaders = lock_or_recover(get_downloaders());
+        downloaders.remove(&id)
+    };
 
     match downloader {
         Some(d) => {
@@ -402,9 +516,10 @@ pub extern "C" fn stop_download(id: i32) -> i32 {
 pub extern "C" fn set_speed_limit(id: i32, speed_limit_bps: u64) -> i32 {
     output_license_once();
 
-    let downloaders = get_downloaders().lock().unwrap();
-    let downloader = downloaders.get(&id).cloned();
-    drop(downloaders);
+    let downloader = {
+        let downloaders = lock_or_recover(get_downloaders());
+        downloaders.get(&id).cloned()
+    };
 
     match downloader {
         Some(d) => {
@@ -421,13 +536,31 @@ pub extern "C" fn set_speed_limit(id: i32, speed_limit_bps: u64) -> i32 {
 pub extern "C" fn set_proxy(id: i32, proxy_url: *const i8) -> i32 {
     output_license_once();
 
-    let downloaders = get_downloaders().lock().unwrap();
-    let downloader = downloaders.get(&id).cloned();
-    drop(downloaders);
+    let downloader = {
+        let downloaders = lock_or_recover(get_downloaders());
+        downloaders.get(&id).cloned()
+    };
 
     match downloader {
         Some(d) => {
-            let proxy = read_c_string(proxy_url);
+            let raw_proxy = match read_c_string_bounded(proxy_url, 2048) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("proxy_url 无效: {}", e);
+                    return -1;
+                }
+            };
+            let proxy = match raw_proxy {
+                Some(raw) => match super::http_downloader::validate_proxy_url(&raw) {
+                    Ok(valid) if !valid.is_empty() => Some(valid),
+                    Ok(_) => None,
+                    Err(e) => {
+                        eprintln!("proxy_url 被拒绝: {}", e);
+                        return -1;
+                    }
+                },
+                None => None,
+            };
 
             block_on(async {
                 d.config.write().await.proxy_url = proxy;
@@ -442,9 +575,10 @@ pub extern "C" fn set_proxy(id: i32, proxy_url: *const i8) -> i32 {
 pub extern "C" fn set_retry_config(id: i32, max_retries: u32, retry_delay_ms: u64, max_retry_delay_ms: u64) -> i32 {
     output_license_once();
 
-    let downloaders = get_downloaders().lock().unwrap();
-    let downloader = downloaders.get(&id).cloned();
-    drop(downloaders);
+    let downloader = {
+        let downloaders = lock_or_recover(get_downloaders());
+        downloaders.get(&id).cloned()
+    };
 
     match downloader {
         Some(d) => {
@@ -464,9 +598,10 @@ pub extern "C" fn set_retry_config(id: i32, max_retries: u32, retry_delay_ms: u6
 pub extern "C" fn get_performance_stats(id: i32) -> *mut std::ffi::c_char {
     output_license_once();
 
-    let downloaders = get_downloaders().lock().unwrap();
-    let downloader = downloaders.get(&id).cloned();
-    drop(downloaders);
+    let downloader = {
+        let downloaders = lock_or_recover(get_downloaders());
+        downloaders.get(&id).cloned()
+    };
 
     match downloader {
         Some(d) => {
@@ -493,5 +628,94 @@ pub extern "C" fn free_string(s: *mut std::ffi::c_char) {
 
     if !s.is_null() {
         unsafe { drop(std::ffi::CString::from_raw(s)) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+
+    fn task(url: &str, save_path: &str) -> DownloadTask {
+        DownloadTask {
+            url: url.to_string(),
+            save_path: save_path.to_string(),
+            show_name: "test".to_string(),
+            id: "1".to_string(),
+            headers: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn test_validate_tasks_rejects_bad_inputs() {
+        assert!(validate_tasks(&[]).is_err());
+        assert!(validate_tasks(&[task("http://example.com/a", "")]).is_err());
+        assert!(validate_tasks(&[task("http://example.com/a\r\nX: y", "/tmp/a")]).is_err());
+        assert!(validate_tasks(&[task("http://example.com/a", "/tmp/a\0b")]).is_err());
+        let too_many: Vec<DownloadTask> = (0..MAX_TASKS + 1)
+            .map(|_| task("http://example.com/a", "/tmp/a"))
+            .collect();
+        assert!(validate_tasks(&too_many).is_err());
+        assert!(validate_tasks(&[task("http://example.com/a", "/tmp/a")]).is_ok());
+    }
+
+    #[test]
+    fn test_validate_headers_rejects_injection_and_oversize() {
+        let mut ok = HashMap::new();
+        ok.insert("X-Token".to_string(), "secret".to_string());
+        assert!(validate_headers(&ok).is_ok());
+
+        let mut crlf = HashMap::new();
+        crlf.insert("X-Test".to_string(), "a\r\nInjected: 1".to_string());
+        assert!(validate_headers(&crlf).is_err());
+
+        let mut bad_name = HashMap::new();
+        bad_name.insert("Bad Header".to_string(), "v".to_string());
+        assert!(validate_headers(&bad_name).is_err());
+
+        let mut long_value = HashMap::new();
+        long_value.insert("X-Long".to_string(), "a".repeat(MAX_HEADER_VALUE_LEN + 1));
+        assert!(validate_headers(&long_value).is_err());
+
+        let too_many: HashMap<String, String> = (0..MAX_HEADER_COUNT + 1)
+            .map(|i| (format!("X-{}", i), "v".to_string()))
+            .collect();
+        assert!(validate_headers(&too_many).is_err());
+    }
+
+    #[test]
+    fn test_validate_user_agent() {
+        assert!(validate_user_agent("MyUA/1.0").is_ok());
+        assert!(validate_user_agent("").is_ok());
+        assert!(validate_user_agent("bad\r\nua").is_err());
+        assert!(validate_user_agent(&"a".repeat(MAX_USER_AGENT_LEN + 1)).is_err());
+    }
+
+    #[test]
+    fn test_ffi_rejects_invalid_inputs_without_panicking() {
+        let tasks = CString::new(
+            r#"[{"url":"http://127.0.0.1:1/x.bin","save_path":"/tmp/tld_ffi_test.bin","show_name":"x","id":"1"}]"#,
+        ).unwrap();
+        let bad_headers = CString::new(r#"{"X-Test":"a\r\nb"}"#).unwrap();
+
+        let id = get_downloader(
+            tasks.as_ptr(), 1, 1, 1, 0, false,
+            std::ptr::null(), std::ptr::null(), std::ptr::null(), bad_headers.as_ptr(),
+        );
+        assert_eq!(id, -1, "CRLF 注入 header 应被拒绝");
+
+        let bad_tasks = CString::new(r#"[{"url":"","save_path":"/tmp/x","show_name":"x","id":"1"}]"#).unwrap();
+        let id = get_downloader(
+            bad_tasks.as_ptr(), 1, 1, 1, 0, false,
+            std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(),
+        );
+        assert_eq!(id, -1, "空 URL 应被拒绝");
+
+        let id = get_downloader(
+            tasks.as_ptr(), 1, 1, 1, 0, false,
+            std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(),
+        );
+        assert!(id > 0);
+        assert_eq!(stop_download(id), 0);
     }
 }
