@@ -9,7 +9,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use super::downloader_interface::{Downloader, BaseDownloader};
 use super::downloader::{DownloadTask, DownloadConfig};
 use super::performance_monitor::PerformanceMonitor;
-use super::file_utils::{create_download_file, validate_file_size, validate_save_path, MAX_FILE_SIZE};
+use super::file_utils::{check_target_for_write, validate_file_size, validate_save_path, StagedFile, MAX_FILE_SIZE};
 
 pub struct SFTPDownloader {
     base: BaseDownloader,
@@ -208,6 +208,8 @@ impl Downloader for SFTPDownloader {
         let (host, port, remote_path, username, password) = Self::parse_sftp_url(&task.url)?;
         let save_path = task.save_path.clone();
         validate_save_path(&save_path)?;
+        let overwrite_policy = self.base.config.as_ref().unwrap().read().await.overwrite_policy;
+        check_target_for_write(&save_path, overwrite_policy)?;
         let monitor = self.monitor.clone();
         let config_ref = self.base.config.as_ref().unwrap().clone();
         let parsed_url = url::Url::parse(&task.url).map_err(|e| format!("Invalid SFTP URL: {}", e))?;
@@ -286,7 +288,7 @@ impl Downloader for SFTPDownloader {
             .await
             .map_err(|e| format!("Open failed: {}", e))?;
 
-        let mut local_file = create_download_file(&save_path, Some(file_size)).await?;
+        let mut staged_file = StagedFile::create(&save_path, Some(file_size), overwrite_policy).await?;
 
         let start_time = Instant::now();
         let mut downloaded: i64 = 0;
@@ -307,16 +309,16 @@ impl Downloader for SFTPDownloader {
             if downloaded.saturating_add(n as i64) > size_cap {
                 return Err(format!("SFTP response exceeded expected file size ({} bytes)", size_cap).into());
             }
-            local_file.write_all(&buf[..n]).await.map_err(|e| e.to_string())?;
+            staged_file.file_mut().write_all(&buf[..n]).await.map_err(|e| e.to_string())?;
             downloaded += n as i64;
         }
 
-        local_file.flush().await.map_err(|e| e.to_string())?;
         let elapsed = start_time.elapsed().as_secs_f64();
 
         if file_size > 0 && downloaded != file_size {
             return Err(format!("Incomplete: {}/{}", downloaded, file_size).into());
         }
+        staged_file.commit(overwrite_policy).await?;
 
         monitor.set_total_bytes(downloaded);
         monitor.add_bytes(downloaded).await;

@@ -49,6 +49,42 @@ fn should_enqueue_event(event_type: &EventType, pending: usize, limit: usize) ->
     is_critical_event(event_type) || pending < limit
 }
 
+/// 原子地预占一个待处理事件槽位：
+/// - 关键事件无条件入队（永不丢弃）；
+/// - 非关键事件使用 CAS 严格限制在 MAX_PENDING_NON_CRITICAL_EVENTS 以内；
+/// 返回 false 表示该事件应被合并丢弃。
+fn reserve_event_slot(event_type: &EventType) -> bool {
+    if is_critical_event(event_type) {
+        PENDING_EVENTS.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    let limit = MAX_PENDING_NON_CRITICAL_EVENTS;
+    let mut current = PENDING_EVENTS.load(Ordering::Relaxed);
+    loop {
+        if current >= limit {
+            return false;
+        }
+        match PENDING_EVENTS.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn pending_event_count() -> usize {
+    PENDING_EVENTS.load(Ordering::Relaxed)
+}
+
+/// 涉及共享回调分发线程的测试需串行，避免慢回调互相干扰断言
+#[cfg(test)]
+pub(crate) static CALLBACK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 static DISPATCHER: once_cell::sync::Lazy<std::sync::mpsc::Sender<DispatchItem>> =
     once_cell::sync::Lazy::new(|| {
         let (tx, rx) = std::sync::mpsc::channel::<DispatchItem>();
@@ -174,7 +210,9 @@ pub async fn send_message(
         // 高频进度/提示事件在积压时合并丢弃，关键事件不受影响
         return Ok(());
     }
-    PENDING_EVENTS.fetch_add(1, Ordering::Relaxed);
+    if !reserve_event_slot(&item.event.event_type) {
+        return Ok(());
+    }
     if DISPATCHER.send(item).is_err() {
         PENDING_EVENTS.fetch_sub(1, Ordering::Relaxed);
     }
@@ -185,6 +223,7 @@ pub async fn send_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn test_critical_events_never_dropped() {
@@ -201,5 +240,125 @@ mod tests {
         assert!(should_enqueue_event(&EventType::Update, 0, 4));
         assert!(!should_enqueue_event(&EventType::Update, 4, 4));
         assert!(!should_enqueue_event(&EventType::Msg, 5, 4));
+    }
+
+    static SLOW_CRITICAL_SEEN: AtomicUsize = AtomicUsize::new(0);
+    static SLOW_UPDATE_SEEN: AtomicUsize = AtomicUsize::new(0);
+    static SLOW_MARKER: &str = "tld-backpressure-stress";
+
+    extern "C" fn slow_callback(event: *const std::ffi::c_char, _data: *const std::ffi::c_char) {
+        if event.is_null() {
+            return;
+        }
+        let text = unsafe { std::ffi::CStr::from_ptr(event) }.to_string_lossy();
+        if !text.contains(SLOW_MARKER) {
+            return;
+        }
+        let parsed: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        let ty = parsed.get("Type").and_then(|v| v.as_str()).unwrap_or("");
+        match ty {
+            "start" | "startOne" | "end" | "endOne" | "err" => {
+                SLOW_CRITICAL_SEEN.fetch_add(1, Ordering::SeqCst);
+            }
+            _ => {
+                SLOW_UPDATE_SEEN.fetch_add(1, Ordering::SeqCst);
+                // 模拟慢回调（仅对进度事件施加延迟，避免测试过慢）
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_slow_callback_backpressure_keeps_critical_events() {
+        let _serial = CALLBACK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        SLOW_CRITICAL_SEEN.store(0, Ordering::SeqCst);
+        SLOW_UPDATE_SEEN.store(0, Ordering::SeqCst);
+
+        let task = super::super::downloader::DownloadTask {
+            url: "http://127.0.0.1:1/x".to_string(),
+            save_path: "/tmp/tld_backpressure.bin".to_string(),
+            show_name: SLOW_MARKER.to_string(),
+            id: "1".to_string(),
+            headers: HashMap::new(),
+        };
+        let mut config = DownloadConfig::new(
+            vec![task], 1, 1, Some(slow_callback), false, None, None, "ua".to_string(), HashMap::new(),
+        );
+        config.show_name = SLOW_MARKER.to_string();
+        let config = Arc::new(RwLock::new(config));
+
+        let ws_client = None;
+        let socket_client = None;
+
+        // 1) 大量进度事件在慢回调下入队；send_message 必须快速返回（不阻塞下载）
+        let started = std::time::Instant::now();
+        for i in 0..20_000u32 {
+            let event = Event {
+                event_type: EventType::Update,
+                name: format!("{} update {}", SLOW_MARKER, i),
+                show_name: SLOW_MARKER.to_string(),
+                id: "1".to_string(),
+            };
+            let _ = send_message(event, HashMap::new(), &config, &ws_client, &socket_client).await;
+        }
+        let enqueue_elapsed = started.elapsed();
+        assert!(
+            enqueue_elapsed < Duration::from_secs(2),
+            "慢回调不应阻塞事件入队，实际耗时 {:?}",
+            enqueue_elapsed
+        );
+        // 待处理数应在非关键上限附近有界（允许正在被回调消费的一项）
+        let pending_after_updates = pending_event_count();
+        assert!(
+            pending_after_updates <= MAX_PENDING_NON_CRITICAL_EVENTS + 2,
+            "待处理事件应受背压上限约束，实际 {}",
+            pending_after_updates
+        );
+
+        // 2) 队列积压期间发送关键事件：必须永不丢弃且入队不阻塞
+        let critical_total = 60usize;
+        let critical_started = std::time::Instant::now();
+        for i in 0..critical_total {
+            let event_type = match i % 4 {
+                0 => EventType::Start,
+                1 => EventType::StartOne,
+                2 => EventType::EndOne,
+                _ => EventType::End,
+            };
+            let event = Event {
+                event_type,
+                name: format!("{} critical {}", SLOW_MARKER, i),
+                show_name: SLOW_MARKER.to_string(),
+                id: "1".to_string(),
+            };
+            let _ = send_message(event, HashMap::new(), &config, &ws_client, &socket_client).await;
+        }
+        assert!(
+            critical_started.elapsed() < Duration::from_secs(1),
+            "关键事件入队不应被慢回调阻塞"
+        );
+
+        // 等待所有关键事件被投递（慢回调处理完积压的进度事件后仍必须投递全部关键事件）
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while SLOW_CRITICAL_SEEN.load(Ordering::SeqCst) < critical_total
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            SLOW_CRITICAL_SEEN.load(Ordering::SeqCst),
+            critical_total,
+            "关键事件不得因队列积压/慢回调被丢弃"
+        );
+        // 非关键事件被有界丢弃（远小于提交的 20000 条）
+        let seen_updates = SLOW_UPDATE_SEEN.load(Ordering::SeqCst);
+        assert!(
+            seen_updates > 0 && seen_updates <= MAX_PENDING_NON_CRITICAL_EVENTS + 512,
+            "进度事件应被背压限制（允许入队期间已被消费的少量事件），实际投递 {}",
+            seen_updates
+        );
     }
 }

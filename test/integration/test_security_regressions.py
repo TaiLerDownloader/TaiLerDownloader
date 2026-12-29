@@ -233,6 +233,72 @@ class TestCallbackUrlHardening:
             ), f"无效回调地址 {cb_url} 不应影响下载"
             dl.stop_download(dl_id)
 
+    def test_remote_callback_respects_host_policy(
+        self, tld_instance, base_url, tmp_download_dir, manifest
+    ):
+        """远程回调链路（WebSocket/Socket）必须遵循主机白名单，不能成为 SSRF 通道。
+
+        说明：下载测试服务器本身位于 127.0.0.1，因此集成测试用白名单放行下载主机、
+        拒绝回调主机（localhost）验证策略生效；block_private 对 ws/socket 回调的
+        拦截由 Rust 单元测试 test_websocket_callback_applies_host_policy /
+        test_socket_callback_applies_host_policy 覆盖。
+        """
+        import socket
+
+        dl = tld_instance._dl
+        expected = str(manifest["tiny_1kb.bin"]["md5"])
+
+        for idx, use_socket in enumerate([False, True]):
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(4)
+            listener.settimeout(0.2)
+            port = listener.getsockname()[1]
+            accepted: list[int] = []
+            stop = threading.Event()
+
+            def accept_loop():
+                while not stop.is_set():
+                    try:
+                        conn, _ = listener.accept()
+                        accepted.append(1)
+                        conn.close()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+
+            thread = threading.Thread(target=accept_loop, daemon=True)
+            thread.start()
+            try:
+                save_path = tmp_download_dir / f"cb_policy_{idx}.bin"
+                cb_url = f"ws://localhost:{port}" if not use_socket else f"localhost:{port}"
+                dl_id = dl.get_downloader(
+                    urls=[f"{base_url}/tiny_1kb.bin"],
+                    save_paths=[str(save_path)],
+                    thread_count=2,
+                    use_callback_url=True,
+                    remote_callback_url=cb_url,
+                    use_socket=use_socket,
+                )
+                assert dl_id > 0
+                assert dl.set_host_allowlist(dl_id, ["127.0.0.1"])
+                assert dl.start_download_by_id(dl_id)
+                assert _wait_for(
+                    lambda: save_path.exists() and md5_file(save_path) == expected,
+                    10,
+                ), "回调主机被白名单拒绝不应影响下载本身"
+                time.sleep(0.5)
+                assert not accepted, (
+                    f"回调主机不在白名单时不应建立连接 (use_socket={use_socket})"
+                )
+                dl.stop_download(dl_id)
+            finally:
+                stop.set()
+                listener.close()
+                thread.join(timeout=2)
+
 
 @pytest.mark.integration
 class TestHeaderHardening:
@@ -428,6 +494,191 @@ class TestHostPolicyHardening:
         expected = str(manifest["tiny_1kb.bin"]["md5"])
         assert _wait_for(lambda: save_path2.exists() and md5_file(save_path2) == expected, 10)
         dl.stop_download(dl_id2)
+
+
+@pytest.mark.integration
+class TestFileWriteHardening:
+    def test_symlink_target_is_rejected(self, tld_instance, base_url, tmp_download_dir):
+        import os
+        import stat
+
+        if os.name != "posix":
+            pytest.skip("符号链接测试仅适用于 POSIX")
+
+        victim = tmp_download_dir / "victim.txt"
+        victim.write_bytes(b"original-secret")
+        link = tmp_download_dir / "symlink_target.bin"
+        link.symlink_to(victim)
+
+        errors, callback = _collect_errors()
+        dl = tld_instance._dl
+        dl_id = dl.get_downloader(
+            urls=[f"{base_url}/tiny_1kb.bin"],
+            save_paths=[str(link)],
+            thread_count=2,
+            callback=callback,
+        )
+        assert dl_id > 0
+        dl.set_retry_config(dl_id, max_retries=0)
+        assert dl.start_download_by_id(dl_id)
+        assert _wait_for(lambda: bool(errors), 10), "符号链接目标应被拒绝"
+        assert any("symlink" in e.lower() for e in errors), errors
+        assert victim.read_bytes() == b"original-secret", "不得跟随符号链接覆盖目标"
+        assert stat.S_ISLNK(link.lstat().st_mode), "符号链接本身不应被替换"
+        dl.stop_download(dl_id)
+
+    def test_overwrite_policy_and_permissions(self, tld_instance, base_url, tmp_download_dir, manifest):
+        import os
+        import stat
+
+        dl = tld_instance._dl
+        expected = str(manifest["tiny_1kb.bin"]["md5"])
+        save_path = tmp_download_dir / "existing.bin"
+        save_path.write_bytes(b"old-content")
+
+        # FailIfExists：目标已存在时拒绝下载，不覆盖原内容
+        errors, callback = _collect_errors()
+        dl_id = dl.get_downloader(
+            urls=[f"{base_url}/tiny_1kb.bin"],
+            save_paths=[str(save_path)],
+            thread_count=2,
+            callback=callback,
+        )
+        assert dl_id > 0
+        assert not dl.set_overwrite_policy(dl_id, "invalid-policy")
+        assert dl.set_overwrite_policy(dl_id, "fail_if_exists")
+        dl.set_retry_config(dl_id, max_retries=0)
+        assert dl.start_download_by_id(dl_id)
+        assert _wait_for(lambda: bool(errors), 10), "FailIfExists 策略应报错"
+        assert save_path.read_bytes() == b"old-content", "FailIfExists 不得覆盖已有文件"
+        dl.stop_download(dl_id)
+
+        # Overwrite：原子替换旧文件，新文件权限 0600（POSIX）
+        dl_id2 = dl.get_downloader(
+            urls=[f"{base_url}/tiny_1kb.bin"],
+            save_paths=[str(save_path)],
+            thread_count=2,
+        )
+        assert dl_id2 > 0
+        assert dl.set_overwrite_policy(dl_id2, "overwrite")
+        assert dl.start_download_by_id(dl_id2)
+        assert _wait_for(
+            lambda: save_path.exists() and md5_file(save_path) == expected,
+            10,
+        ), "Overwrite 策略应替换目标文件"
+        if os.name == "posix":
+            mode = stat.S_IMODE(save_path.stat().st_mode)
+            assert mode == 0o600, f"下载文件权限应为 0600，实际 {oct(mode)}"
+        dl.stop_download(dl_id2)
+
+    def test_new_parent_directories_are_private(self, tld_instance, base_url, tmp_download_dir, manifest):
+        import os
+        import stat
+
+        if os.name != "posix":
+            pytest.skip("目录权限测试仅适用于 POSIX")
+
+        dl = tld_instance._dl
+        nested_dir = tmp_download_dir / "created_by_downloader" / "sub"
+        save_path = nested_dir / "nested.bin"
+        dl_id = dl.get_downloader(
+            urls=[f"{base_url}/tiny_1kb.bin"],
+            save_paths=[str(save_path)],
+            thread_count=2,
+        )
+        assert dl_id > 0
+        assert dl.start_download_by_id(dl_id)
+        expected = str(manifest["tiny_1kb.bin"]["md5"])
+        assert _wait_for(
+            lambda: save_path.exists() and md5_file(save_path) == expected,
+            10,
+        ), "应自动创建父目录并完成下载"
+        for d in (tmp_download_dir / "created_by_downloader", nested_dir):
+            mode = stat.S_IMODE(d.stat().st_mode)
+            assert mode == 0o700, f"自动创建目录权限应为 0700，实际 {oct(mode)}"
+        dl.stop_download(dl_id)
+
+
+@pytest.mark.integration
+class TestConcurrencyAndBackpressure:
+    def test_concurrent_pause_resume_stop_race(self, tld_instance, base_url, tmp_download_dir):
+        """并发 pause/resume/set_speed_limit/stop 压力测试：不应死锁、崩溃或泄漏句柄。"""
+        dl = tld_instance._dl
+        save_path = tmp_download_dir / "race_stress.bin"
+        dl_id = dl.get_downloader(
+            urls=[f"{base_url}/medium_1mb.bin"],
+            save_paths=[str(save_path)],
+            thread_count=4,
+        )
+        assert dl_id > 0
+        assert dl.set_speed_limit(dl_id, 256 * 1024)
+        assert dl.start_download_by_id(dl_id)
+
+        errors: list[BaseException] = []
+
+        def worker(kind: int):
+            try:
+                for _ in range(20):
+                    if kind == 0:
+                        dl.pause_download(dl_id)
+                    elif kind == 1:
+                        dl.resume_download(dl_id)
+                    elif kind == 2:
+                        dl.set_speed_limit(dl_id, 512 * 1024)
+                    else:
+                        dl.get_performance_stats(dl_id)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        time.sleep(0.2)
+        assert dl.stop_download(dl_id)
+        for t in threads:
+            t.join(timeout=15)
+            assert not t.is_alive(), "并发 pause/resume/stop 出现挂起/死锁"
+        assert not errors, f"并发竞态线程出现异常: {errors}"
+        # 已释放句柄再次操作不应崩溃，且应返回失败（-1 或 False）
+        assert not dl.start_download_by_id(dl_id)
+
+    def test_slow_callback_does_not_block_download_and_keeps_critical_events(
+        self, tld_instance, base_url, tmp_download_dir, manifest
+    ):
+        events: list[str] = []
+        lock = threading.Lock()
+
+        def slow_callback(event, msg):
+            if event.get("Type") in ("start", "startOne", "end", "endOne", "err"):
+                with lock:
+                    events.append(event.get("Type"))
+            time.sleep(0.05)
+
+        dl = tld_instance._dl
+        save_path = tmp_download_dir / "slow_cb.bin"
+        dl_id = dl.get_downloader(
+            urls=[f"{base_url}/medium_1mb.bin"],
+            save_paths=[str(save_path)],
+            thread_count=4,
+            callback=slow_callback,
+        )
+        assert dl_id > 0
+        start = time.time()
+        assert dl.start_download_by_id(dl_id)
+        expected = str(manifest["medium_1mb.bin"]["md5"])
+        assert _wait_for(
+            lambda: save_path.exists() and md5_file(save_path) == expected,
+            15,
+        ), "慢回调不应阻塞下载完成"
+        elapsed = time.time() - start
+        assert elapsed < 12, f"下载被慢回调阻塞，耗时 {elapsed:.2f}s"
+
+        # 等待关键生命周期事件全部投递（慢回调需要时间消费队列）
+        assert _wait_for(
+            lambda: "end" in events and "start" in events and "startOne" in events and "endOne" in events,
+            20,
+        ), f"关键事件缺失: {events}"
+        dl.stop_download(dl_id)
 
 
 @pytest.mark.integration

@@ -4,11 +4,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
 use futures::sink::SinkExt;
 use serde::{Deserialize, Serialize};
-use super::downloader::{Event, EventType};
+use super::downloader::{DownloadConfig, Event, EventType, HostPolicy};
 
 const WS_SEND_QUEUE_SIZE: usize = 1024;
 
@@ -29,34 +29,55 @@ pub struct ProgressMessageWs {
 
 pub struct WebSocketClient {
     url: String,
+    config: Arc<RwLock<DownloadConfig>>,
     connection: Arc<tokio::sync::Mutex<Option<WsStream>>>,
     connected: Arc<AtomicBool>,
     send_queue: tokio::sync::broadcast::Sender<Vec<u8>>,
     done: Arc<AtomicBool>,
     close_once: Arc<AtomicBool>,
+    started: Arc<AtomicBool>,
 }
 
 impl WebSocketClient {
-    pub fn new(url: String) -> Self {
-        let client = WebSocketClient {
+    pub fn new(url: String, config: Arc<RwLock<DownloadConfig>>) -> Self {
+        WebSocketClient {
             url,
+            config,
             connection: Arc::new(Mutex::new(None)),
             connected: Arc::new(AtomicBool::new(false)),
             send_queue: tokio::sync::broadcast::channel(WS_SEND_QUEUE_SIZE).0,
             done: Arc::new(AtomicBool::new(false)),
             close_once: Arc::new(AtomicBool::new(false)),
-        };
-
-        if !client.url.is_empty() {
-            let handle = spawn_handle();
-            let connect_client = client.clone();
-            handle.spawn(async move {
-                connect_client.connect().await;
-            });
-            client.start_write_loop(&handle);
+            started: Arc::new(AtomicBool::new(false)),
         }
+    }
 
-        client
+    /// 显式启动回调连接与写循环（由下载器在启动时调用，确保主机策略已生效）
+    pub fn start(&self) {
+        if self.url.is_empty() || self.started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if self.done.load(Ordering::SeqCst) {
+            return;
+        }
+        let handle = spawn_handle();
+        let connect_client = self.clone();
+        handle.spawn(async move {
+            connect_client.connect().await;
+        });
+        self.start_write_loop(&handle);
+    }
+
+    /// 校验并规范化 WebSocket 回调地址，同时应用主机白名单/私网封禁策略
+    async fn resolve_websocket_url(raw: &str, policy: &HostPolicy) -> Result<String, String> {
+        let ws_url = Self::normalize_websocket_url(raw);
+        if ws_url.is_empty() {
+            return Err("WebSocket 回调地址无效或 scheme 不被允许".to_string());
+        }
+        let parsed = url::Url::parse(&ws_url)
+            .map_err(|e| format!("WebSocket 回调地址解析失败: {}", e))?;
+        policy.validate_url(&parsed).await?;
+        Ok(ws_url)
     }
 
     async fn connect(&self) {
@@ -64,11 +85,14 @@ impl WebSocketClient {
             return;
         }
 
-        let ws_url = Self::normalize_websocket_url(&self.url);
-        if ws_url.is_empty() {
-            eprintln!("WebSocket 回调地址无效，已忽略: {}", self.url);
-            return;
-        }
+        let policy = self.config.read().await.host_policy.clone();
+        let ws_url = match Self::resolve_websocket_url(&self.url, &policy).await {
+            Ok(u) => u,
+            Err(e) => {
+                eprintln!("WebSocket 回调地址被拒绝: {} ({})", self.url, e);
+                return;
+            }
+        };
 
         match tokio::time::timeout(Duration::from_secs(10), connect_async(&ws_url)).await {
             Ok(Ok((ws_stream, _))) => {
@@ -240,11 +264,13 @@ impl Clone for WebSocketClient {
     fn clone(&self) -> Self {
         WebSocketClient {
             url: self.url.clone(),
+            config: self.config.clone(),
             connection: self.connection.clone(),
             connected: self.connected.clone(),
             send_queue: self.send_queue.clone(),
             done: self.done.clone(),
             close_once: self.close_once.clone(),
+            started: self.started.clone(),
         }
     }
 }
@@ -267,5 +293,38 @@ mod tests {
         assert!(WebSocketClient::normalize_websocket_url("gopher://example.com/x").is_empty());
         assert!(WebSocketClient::normalize_websocket_url("ws://").is_empty());
         assert!(WebSocketClient::normalize_websocket_url("ws://example.com/a\r\nb").is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_websocket_callback_applies_host_policy() {
+        // 白名单：不在列表中的主机被拒绝，允许的子域通过
+        let allow_policy = HostPolicy::from_allowlist(vec!["*.cb.example.com".to_string()]).unwrap();
+        assert!(WebSocketClient::resolve_websocket_url("wss://a.cb.example.com/hook", &allow_policy).await.is_ok());
+        assert!(WebSocketClient::resolve_websocket_url("wss://evil.example.com/hook", &allow_policy).await.is_err());
+
+        // 私网封禁：环回/私网 IP 与 localhost 被拒绝
+        let private_policy = HostPolicy { allowlist: vec![], block_private: true };
+        for url in [
+            "ws://127.0.0.1:9000",
+            "ws://localhost:9000",
+            "wss://10.0.0.5/cb",
+            "ws://[::1]:9000",
+        ] {
+            assert!(
+                WebSocketClient::resolve_websocket_url(url, &private_policy).await.is_err(),
+                "私网回调地址应被拒绝: {}",
+                url
+            );
+        }
+        assert!(WebSocketClient::resolve_websocket_url("wss://93.184.216.34/cb", &private_policy).await.is_ok());
+
+        // scheme 校验：非 ws/wss（且不可转换为 ws/wss）一律拒绝
+        for url in ["file:///etc/passwd", "gopher://example.com/x", "ftp://example.com/cb"] {
+            assert!(
+                WebSocketClient::resolve_websocket_url(url, &HostPolicy::default()).await.is_err(),
+                "非法 scheme 应被拒绝: {}",
+                url
+            );
+        }
     }
 }

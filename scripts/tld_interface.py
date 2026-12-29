@@ -312,6 +312,9 @@ class TLDownloader:
         if hasattr(dll, "set_block_private_hosts"):
             dll.set_block_private_hosts.argtypes = [ctypes.c_int, ctypes.c_bool]
             dll.set_block_private_hosts.restype = ctypes.c_int
+        if hasattr(dll, "set_overwrite_policy"):
+            dll.set_overwrite_policy.argtypes = [ctypes.c_int, ctypes.c_int]
+            dll.set_overwrite_policy.restype = ctypes.c_int
 
         # --- set_retry_config ---
         dll.set_retry_config.argtypes = [ctypes.c_int, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_uint64]
@@ -700,6 +703,33 @@ class TLDownloader:
         ret = fn(ctypes.c_int(downloader_id), ctypes.c_bool(block_private))
         if ret != 0:
             _logger.warning(f"set_block_private_hosts(id={downloader_id}) 返回 {ret}（失败）")
+        return ret == 0
+
+    def set_overwrite_policy(self, downloader_id: int, policy: str = "overwrite") -> bool:
+        """
+        设置目标文件已存在时的覆盖策略。
+
+        参数:
+            downloader_id: 下载器实例 ID
+            policy: "overwrite"（默认，下载完成后原子替换旧文件）或
+                    "fail_if_exists"（目标已存在时拒绝下载，不覆盖用户数据）
+
+        返回:
+            True 表示成功，False 表示失败
+        """
+        fn = getattr(self._dll, "set_overwrite_policy", None)
+        if fn is None:
+            _logger.warning("当前动态库不支持 set_overwrite_policy")
+            return False
+        fn.argtypes = [ctypes.c_int, ctypes.c_int]
+        fn.restype = ctypes.c_int
+        codes = {"overwrite": 0, "fail_if_exists": 1}
+        if policy not in codes:
+            _logger.warning(f"未知 overwrite policy: {policy!r}")
+            return False
+        ret = fn(ctypes.c_int(downloader_id), ctypes.c_int(codes[policy]))
+        if ret != 0:
+            _logger.warning(f"set_overwrite_policy(id={downloader_id}) 返回 {ret}（失败）")
         return ret == 0
 
     def set_retry_config(self, downloader_id: int, max_retries: int = 3, retry_delay_ms: int = 1000, max_retry_delay_ms: int = 30000) -> bool:

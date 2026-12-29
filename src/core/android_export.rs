@@ -8,7 +8,7 @@ use jni::objects::JClass;
 #[cfg(feature = "android")]
 use jni::sys::{jint, jboolean};
 #[cfg(feature = "android")]
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 #[cfg(feature = "android")]
 use std::collections::HashMap;
 
@@ -16,20 +16,6 @@ use std::collections::HashMap;
 use super::downloader::{HSDownloader, DownloadTask, DownloadConfig, Event, EventType, UA};
 #[cfg(feature = "android")]
 use super::send_message::send_message;
-
-#[cfg(feature = "android")]
-fn get_downloaders() -> &'static Mutex<HashMap<i32, Arc<HSDownloader>>> {
-    static DOWNLOADERS: once_cell::sync::Lazy<Mutex<HashMap<i32, Arc<HSDownloader>>>> =
-        once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
-    &DOWNLOADERS
-}
-
-#[cfg(feature = "android")]
-fn get_downloader_id() -> &'static Mutex<i32> {
-    static DOWNLOADER_ID: once_cell::sync::Lazy<Mutex<i32>> =
-        once_cell::sync::Lazy::new(|| Mutex::new(0));
-    &DOWNLOADER_ID
-}
 
 #[cfg(feature = "android")]
 fn normalize_thread_count(thread_count: jint) -> usize {
@@ -79,13 +65,45 @@ use jni::Outcome;
 
 #[cfg(feature = "android")]
 fn jstring_to_string(env: &mut EnvUnowned<'_>, jstr: &jni::objects::JString<'_>) -> Option<String> {
+    let raw_ptr = jstr.as_raw();
     let outcome = env.with_env(|e: &mut jni::Env<'_>| -> Result<String, jni::errors::Error> {
-        let java_str = e.get_string(jstr)?;
-        Ok(java_str.to_string())
+        let read_result = {
+            let java_str = e.get_string(jstr);
+            java_str.map(|s| s.to_string())
+        };
+        // 显式释放入参的局部引用，避免在单次 JNI 调用中累积本地引用
+        let raw_obj = unsafe { jni::objects::JObject::from_raw(e, raw_ptr) };
+        e.delete_local_ref(raw_obj);
+        // 异常检查：清理并记录 JVM 侧异常，避免异常状态污染后续 JNI 调用
+        match read_result {
+            Ok(s) => {
+                if e.exception_check() {
+                    eprintln!("[SECURITY] JNI pending exception after get_string, clearing");
+                    e.exception_clear();
+                    Err(jni::errors::Error::JavaException)
+                } else {
+                    Ok(s)
+                }
+            }
+            Err(err) => {
+                if e.exception_check() {
+                    eprintln!("[SECURITY] JNI exception while reading jstring: {:?}", err);
+                    e.exception_clear();
+                }
+                Err(err)
+            }
+        }
     });
     match outcome.into_outcome() {
         Outcome::Ok(s) => Some(s),
-        _ => None,
+        Outcome::Err(err) => {
+            eprintln!("[SECURITY] JNI jstring 转换失败: {:?}", err);
+            None
+        }
+        Outcome::Panic(_) => {
+            eprintln!("[SECURITY] JNI jstring 转换发生 panic");
+            None
+        }
     }
 }
 
@@ -169,21 +187,8 @@ fn Java_com_tthsd_TTHSDLibrary_startDownload_impl<'local>(
     );
 
     let downloader = Arc::new(HSDownloader::new(config));
-
-    let downloader_id = {
-        let mut id = super::export::lock_or_recover(get_downloader_id());
-        let next = id.wrapping_add(1);
-        *id = if next <= 0 { 1 } else { next };
-        *id
-    };
-
-    {
-        let mut downloaders = super::export::lock_or_recover(get_downloaders());
-        downloaders.insert(downloader_id, downloader.clone());
-    }
-
+    let downloader_id = super::export::register_downloader(downloader.clone());
     spawn_run(downloader, is_multiple != jni::sys::JNI_FALSE);
-
     downloader_id
 }
 
@@ -247,20 +252,7 @@ fn Java_com_tthsd_TTHSDLibrary_getDownloader_impl<'local>(
     );
 
     let downloader = Arc::new(HSDownloader::new(config));
-
-    let downloader_id = {
-        let mut id = super::export::lock_or_recover(get_downloader_id());
-        let next = id.wrapping_add(1);
-        *id = if next <= 0 { 1 } else { next };
-        *id
-    };
-
-    {
-        let mut downloaders = super::export::lock_or_recover(get_downloaders());
-        downloaders.insert(downloader_id, downloader);
-    }
-
-    downloader_id
+    super::export::register_downloader(downloader)
 }
 
 /// JNI 函数: 启动指定 ID 的下载
@@ -270,12 +262,7 @@ fn Java_com_tthsd_TTHSDLibrary_startDownloadById_impl<'local>(
     _class: JClass,
     id: jint,
 ) -> jint {
-    let downloader = {
-        let downloaders = super::export::lock_or_recover(get_downloaders());
-        downloaders.get(&id).cloned()
-    };
-
-    match downloader {
+    match super::export::lookup_downloader(id) {
         Some(d) => {
             spawn_run(d, false);
             0
@@ -291,12 +278,7 @@ fn Java_com_tthsd_TTHSDLibrary_startMultipleDownloadsById_impl<'local>(
     _class: JClass,
     id: jint,
 ) -> jint {
-    let downloader = {
-        let downloaders = super::export::lock_or_recover(get_downloaders());
-        downloaders.get(&id).cloned()
-    };
-
-    match downloader {
+    match super::export::lookup_downloader(id) {
         Some(d) => {
             spawn_run(d, true);
             0
@@ -312,12 +294,7 @@ fn Java_com_tthsd_TTHSDLibrary_pauseDownload_impl<'local>(
     _class: JClass,
     id: jint,
 ) -> jint {
-    let downloader = {
-        let downloaders = super::export::lock_or_recover(get_downloaders());
-        downloaders.get(&id).cloned()
-    };
-
-    match downloader {
+    match super::export::lookup_downloader(id) {
         Some(d) => {
             super::export::block_on(async {
                 d.pause_download().await;
@@ -337,12 +314,7 @@ fn Java_com_tthsd_TTHSDLibrary_resumeDownload_impl<'local>(
     _class: JClass,
     id: jint,
 ) -> jint {
-    let downloader = {
-        let downloaders = super::export::lock_or_recover(get_downloaders());
-        downloaders.get(&id).cloned()
-    };
-
-    match downloader {
+    match super::export::lookup_downloader(id) {
         Some(d) => {
             if d.is_running() {
                 return -1;
@@ -363,12 +335,7 @@ fn Java_com_tthsd_TTHSDLibrary_stopDownload_impl<'local>(
     _class: JClass,
     id: jint,
 ) -> jint {
-    let downloader = {
-        let mut downloaders = super::export::lock_or_recover(get_downloaders());
-        downloaders.remove(&id)
-    };
-
-    match downloader {
+    match super::export::remove_downloader(id) {
         Some(d) => {
             let result = super::export::block_on(async {
                 d.stop_download().await

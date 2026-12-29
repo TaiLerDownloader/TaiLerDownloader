@@ -14,6 +14,44 @@ env:
 
 jobs:
   # ═══════════════════════════════════════════════════════════════
+  #  供应链安全审计：临时副本生成 Cargo.lock 后运行 cargo audit / cargo deny
+  #  （仓库按上游约定不提交 Cargo.lock，构建/测试不加 --locked）
+  # ═══════════════════════════════════════════════════════════════
+  security-audit:
+    runs-on: ubuntu-latest
+    name: 供应链安全审计 (cargo audit / cargo deny)
+    steps:
+      - name: 📥 检出代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: 🦀 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: 🔧 安装 cargo-audit
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        with:
+          tool: cargo-audit
+
+      - name: 🔧 安装 cargo-deny
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        with:
+          tool: cargo-deny
+
+      - name: 🔍 依赖漏洞与策略审计（临时目录生成 lockfile，不提交）
+        shell: bash
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          cp -r Cargo.toml vendor src .cargo "$TMP_DIR"/
+          cd "$TMP_DIR"
+          cargo generate-lockfile
+          echo "== cargo audit =="
+          cargo audit --deny warnings
+          echo "== cargo deny check =="
+          cargo deny --config "$GITHUB_WORKSPACE/deny.toml" check advisories bans sources
+
+  # ═══════════════════════════════════════════════════════════════
   #  桌面平台构建 (Windows × AMD64 / ARM64)
   #  按系统拆分，便于各系统测试 job 独立判断对应构建结果
   # ═══════════════════════════════════════════════════════════════
@@ -36,10 +74,10 @@ jobs:
 
     steps:
       - name: 📥 检出代码
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: 🦀 安装 Rust 工具链
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
 
@@ -49,7 +87,7 @@ jobs:
           echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
 
       - name: 📦 缓存 Cargo
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -89,7 +127,7 @@ jobs:
         run: llvm-strip ${{ matrix.artifact_name }}
 
       - name: 📤 上传产物
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.artifact_name }}
@@ -118,10 +156,10 @@ jobs:
 
     steps:
       - name: 📥 检出代码
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: 🦀 安装 Rust 工具链
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
 
@@ -131,7 +169,7 @@ jobs:
           sudo apt-get install -y cmake clang llvm
 
       - name: 📦 缓存 Cargo
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -162,14 +200,14 @@ jobs:
           echo "产物: $DST ($(du -h "$DST" | cut -f1))"
 
       - name: 📦 使用 UPX 5.1.1 压缩 Linux 产物
-        uses: crazy-max/ghaction-upx@v4
+        uses: crazy-max/ghaction-upx@835d1b5f38e9e1d41855ba83b41b81f380a53642 # v4.1.0
         with:
           version: v5.1.1
           files: ${{ matrix.artifact_name }}
           args: --best --lzma
 
       - name: 📤 上传产物
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.artifact_name }}
@@ -197,10 +235,10 @@ jobs:
 
     steps:
       - name: 📥 检出代码
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: 🦀 安装 Rust 工具链
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
 
@@ -210,7 +248,7 @@ jobs:
           echo "$(brew --prefix llvm)/bin" >> $GITHUB_PATH
 
       - name: 📦 缓存 Cargo
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -235,7 +273,7 @@ jobs:
         run: strip -S ${{ matrix.artifact_name }}
 
       - name: 📤 上传产物
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.artifact_name }}
@@ -258,10 +296,10 @@ jobs:
 
     steps:
       - name: 📥 检出代码
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: 🦀 安装 Rust 工具链
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
 
@@ -270,7 +308,7 @@ jobs:
           rustup target add ${{ matrix.target }} || true
 
       - name: 📦 缓存 Cargo
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -299,7 +337,7 @@ jobs:
           strip -S TaiLerDownloader_ios_${{ matrix.suffix }}.dylib
 
       - name: 📤 上传产物
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: TaiLerDownloader_ios_${{ matrix.suffix }}.dylib
           path: TaiLerDownloader_ios_${{ matrix.suffix }}.dylib
@@ -327,10 +365,10 @@ jobs:
 
     steps:
       - name: 📥 检出代码
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: 🦀 安装 Rust 工具链
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
 
@@ -340,7 +378,7 @@ jobs:
           sudo apt-get install -y cmake clang llvm
 
       - name: 📦 缓存 Cargo
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -384,7 +422,7 @@ jobs:
           esac
 
       - name: 📤 上传产物
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: TaiLerDownloader_android_${{ matrix.suffix }}.so
           path: TaiLerDownloader_android_${{ matrix.suffix }}.so
@@ -409,7 +447,7 @@ jobs:
 
     steps:
       - name: 📥 检出代码
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
 
       - name: 🔧 安装系统依赖 (CMake + Clang/LLVM，boring-sys2 依赖)
@@ -504,12 +542,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
 
       - name: 🦀 安装 Rust nightly (OHOS 支持)
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
         with:
           targets: ${{ matrix.target }}
 
       - name: 📦 缓存 Cargo
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -665,14 +703,14 @@ jobs:
       #     upx --best --lzma "$ARTIFACT"
 
       - name: 📦 使用 UPX 5.1.1 压缩产物
-        uses: crazy-max/ghaction-upx@v4
+        uses: crazy-max/ghaction-upx@835d1b5f38e9e1d41855ba83b41b81f380a53642 # v4.1.0
         with:
           version: v5.1.1
           files: TaiLerDownloader_harmony_${{ matrix.suffix }}.so
           args: --best --lzma
 
       - name: 📤 上传产物
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: TaiLerDownloader_harmony_${{ matrix.suffix }}.so
           path: TaiLerDownloader_harmony_${{ matrix.suffix }}.so
@@ -689,7 +727,7 @@ jobs:
 
     steps:
       - name: 📥 检出代码
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: 🔍 检查构建结果与产物
         shell: bash
@@ -712,7 +750,7 @@ jobs:
           echo "✅ 构建成功且产物存在: ${ARTIFACT_NAME}"
 
       - name: 📥 下载构建产物
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: TaiLerDownloader.so
           path: .
@@ -728,7 +766,7 @@ jobs:
           sudo apt-get install -y cmake clang llvm
 
       - name: 🐍 安装 Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
 
@@ -770,7 +808,7 @@ jobs:
 
     steps:
       - name: 📥 检出代码
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: 🔍 检查构建结果与产物
         shell: bash
@@ -793,7 +831,7 @@ jobs:
           echo "✅ 构建成功且产物存在: ${ARTIFACT_NAME}"
 
       - name: 📥 下载构建产物
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: TaiLerDownloader.dll
           path: .
@@ -809,7 +847,7 @@ jobs:
           echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
 
       - name: 🐍 安装 Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
 
@@ -851,7 +889,7 @@ jobs:
 
     steps:
       - name: 📥 检出代码
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: 🔍 检查构建结果与产物
         shell: bash
@@ -874,7 +912,7 @@ jobs:
           echo "✅ 构建成功且产物存在: ${ARTIFACT_NAME}"
 
       - name: 📥 下载构建产物
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: TaiLerDownloader_arm64.dylib
           path: .
@@ -894,7 +932,7 @@ jobs:
           echo "$(brew --prefix llvm)/bin" >> $GITHUB_PATH
 
       - name: 🐍 安装 Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
 
@@ -936,7 +974,7 @@ jobs:
 
     steps:
       - name: 📥 下载所有产物
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
 
@@ -975,7 +1013,7 @@ jobs:
           7z a -t7z -m0=lzma2 -mx=9 ../TaiLerDownloader-${{ github.ref_name }}.7z *
 
       - name: 🚀 创建 GitHub Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           files: TaiLerDownloader-${{ github.ref_name }}.7z
           generate_release_notes: true

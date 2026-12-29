@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use super::downloader::{Event, EventType};
+use super::downloader::{DownloadConfig, Event, EventType, HostPolicy};
 
 const SOCKET_SEND_QUEUE_SIZE: usize = 1024;
 
@@ -26,38 +26,47 @@ pub struct ProgressMessageS {
 
 pub struct SocketClient {
     address: String,
+    config: Arc<RwLock<DownloadConfig>>,
     connection: Arc<tokio::sync::Mutex<Option<tokio::net::TcpStream>>>,
     connected: Arc<AtomicBool>,
     send_queue: tokio::sync::broadcast::Sender<Vec<u8>>,
     done: Arc<AtomicBool>,
     close_once: Arc<AtomicBool>,
+    started: Arc<AtomicBool>,
 }
 
 impl SocketClient {
-    pub fn new(address: String) -> Self {
-        let client = SocketClient {
+    pub fn new(address: String, config: Arc<RwLock<DownloadConfig>>) -> Self {
+        SocketClient {
             address,
+            config,
             connection: Arc::new(Mutex::new(None)),
             connected: Arc::new(AtomicBool::new(false)),
             send_queue: tokio::sync::broadcast::channel(SOCKET_SEND_QUEUE_SIZE).0,
             done: Arc::new(AtomicBool::new(false)),
             close_once: Arc::new(AtomicBool::new(false)),
-        };
-
-        if !client.address.is_empty() {
-            let handle = spawn_handle();
-            let connect_client = client.clone();
-            handle.spawn(async move {
-                connect_client.connect().await;
-            });
-            client.start_write_loop(&handle);
+            started: Arc::new(AtomicBool::new(false)),
         }
-
-        client
     }
 
-    /// 解析 socket 目标地址，兼容 `host:port` 与 `http(s)://host:port/path` 形式
-    fn parse_address(raw: &str) -> Option<String> {
+    /// 显式启动回调连接与写循环（由下载器在启动时调用，确保主机策略已生效）
+    pub fn start(&self) {
+        if self.address.is_empty() || self.started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if self.done.load(Ordering::SeqCst) {
+            return;
+        }
+        let handle = spawn_handle();
+        let connect_client = self.clone();
+        handle.spawn(async move {
+            connect_client.connect().await;
+        });
+        self.start_write_loop(&handle);
+    }
+
+    /// 解析 socket 目标为 (host, port)，兼容 `host:port` 与 `http(s)://host:port/path` 形式
+    fn parse_target(raw: &str) -> Option<(String, u16)> {
         let raw = raw.trim();
         if raw.is_empty() || raw.len() > 2048 || raw.chars().any(|c| c.is_control()) {
             return None;
@@ -81,13 +90,13 @@ impl SocketClient {
             if port == 0 {
                 return None;
             }
-            return Some(format!("{}:{}", host, port));
+            return Some((host.to_string(), port));
         }
         if let Ok(sock_addr) = raw.parse::<std::net::SocketAddr>() {
             if sock_addr.port() == 0 {
                 return None;
             }
-            return Some(sock_addr.to_string());
+            return Some((sock_addr.ip().to_string(), sock_addr.port()));
         }
         let (host, port_str) = raw.rsplit_once(':')?;
         if host.is_empty() || host.contains(':') || host.chars().any(|c| c.is_whitespace()) {
@@ -97,7 +106,21 @@ impl SocketClient {
         if port == 0 {
             return None;
         }
+        Some((host.to_string(), port))
+    }
+
+    /// 解析并展示规范化的 socket 目标地址
+    #[cfg(test)]
+    fn parse_address(raw: &str) -> Option<String> {
+        let (host, port) = Self::parse_target(raw)?;
         Some(format!("{}:{}", host, port))
+    }
+
+    /// 校验 socket 目标地址，返回经过主机策略检查的可连接地址列表
+    async fn resolve_target(raw: &str, policy: &HostPolicy) -> Result<Vec<std::net::SocketAddr>, String> {
+        let (host, port) = Self::parse_target(raw)
+            .ok_or_else(|| "无效的 Socket 回调地址或 scheme".to_string())?;
+        policy.resolve_checked(&host, port).await
     }
 
     async fn connect(&self) {
@@ -105,12 +128,32 @@ impl SocketClient {
             return;
         }
 
-        let Some(addr) = Self::parse_address(&self.address) else {
+        let Some((host, port)) = Self::parse_target(&self.address) else {
             eprintln!("Socket连接失败: 无效地址 {}", self.address);
             return;
         };
 
-        match tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect(&addr)).await {
+        let policy = self.config.read().await.host_policy.clone();
+        let addrs = match Self::resolve_target(&self.address, &policy).await {
+            Ok(addrs) => addrs,
+            Err(e) => {
+                eprintln!("Socket 回调地址被拒绝: {} ({})", self.address, e);
+                return;
+            }
+        };
+
+        let connect_res = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut last_err: Option<std::io::Error> = None;
+            for addr in &addrs {
+                match tokio::net::TcpStream::connect(addr).await {
+                    Ok(conn) => return Ok(conn),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no address")))
+        }).await;
+
+        match connect_res {
             Ok(Ok(conn)) => {
                 let mut connection = self.connection.lock().await;
                 *connection = Some(conn);
@@ -120,7 +163,7 @@ impl SocketClient {
                 eprintln!("Socket connection failed: {:?}", e);
             }
             Err(_) => {
-                eprintln!("Socket connection timed out: {}", addr);
+                eprintln!("Socket connection timed out: {}:{}", host, port);
             }
         }
     }
@@ -246,11 +289,13 @@ impl Clone for SocketClient {
     fn clone(&self) -> Self {
         SocketClient {
             address: self.address.clone(),
+            config: self.config.clone(),
             connection: self.connection.clone(),
             connected: self.connected.clone(),
             send_queue: self.send_queue.clone(),
             done: self.done.clone(),
             close_once: self.close_once.clone(),
+            started: self.started.clone(),
         }
     }
 }
@@ -278,5 +323,33 @@ mod tests {
         assert!(SocketClient::parse_address("host:99999").is_none());
         assert!(SocketClient::parse_address("no-port").is_none());
         assert!(SocketClient::parse_address("host:80\r\nextra").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_socket_callback_applies_host_policy() {
+        // 白名单：未授权主机被拒绝
+        let allow_policy = HostPolicy::from_allowlist(vec!["127.0.0.1".to_string()]).unwrap();
+        assert!(SocketClient::resolve_target("127.0.0.1:9000", &allow_policy).await.is_ok());
+        assert!(SocketClient::resolve_target("127.0.0.2:9000", &allow_policy).await.is_err());
+
+        // 私网封禁：环回/localhost/私网被拒绝，公网 IP 字面量通过
+        let private_policy = HostPolicy { allowlist: vec![], block_private: true };
+        for target in ["127.0.0.1:9000", "localhost:9000", "10.0.0.5:9000", "[::1]:9000"] {
+            assert!(
+                SocketClient::resolve_target(target, &private_policy).await.is_err(),
+                "私网 Socket 回调目标应被拒绝: {}",
+                target
+            );
+        }
+        assert!(SocketClient::resolve_target("93.184.216.34:9000", &private_policy).await.is_ok());
+
+        // scheme 校验：https/wss/file 等被拒绝
+        for target in ["https://example.com/cb", "wss://example.com/cb", "file:///etc/passwd"] {
+            assert!(
+                SocketClient::resolve_target(target, &HostPolicy::default()).await.is_err(),
+                "非法 scheme 应被拒绝: {}",
+                target
+            );
+        }
     }
 }

@@ -9,7 +9,7 @@ use rustls::crypto::aws_lc_rs;
 use super::downloader_interface::{Downloader, BaseDownloader};
 use super::downloader::{DownloadTask, DownloadConfig};
 use super::performance_monitor::PerformanceMonitor;
-use super::file_utils::{create_download_file, validate_file_size, validate_save_path, MAX_FILE_SIZE};
+use super::file_utils::{check_target_for_write, validate_file_size, validate_save_path, StagedFile, MAX_FILE_SIZE};
 
 const H3_RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -115,13 +115,11 @@ impl HTTP3Downloader {
         let endpoint = Self::build_quic_endpoint()
             .map_err(|e| format!("Failed to build QUIC endpoint: {}", e))?;
 
-        // DNS resolution
-        let addr_str = format!("{}:{}", host, port);
-        let addrs: Vec<SocketAddr> = tokio::net::lookup_host(&addr_str).await
-            .map_err(|e| format!("DNS resolution failed ({}): {}", addr_str, e))?
-            .collect();
-
-        let server_addr = addrs.into_iter().next()
+        // DNS 解析并经过主机策略检查（block_private 时拒绝任何私网解析结果，
+        // 且直接连接到本次校验过的地址，消除解析与建连之间的 TOCTOU）
+        let server_addrs = host_policy.resolve_checked(&host, port).await
+            .map_err(|e| format!("DNS resolution rejected ({}): {}", host, e))?;
+        let server_addr = *server_addrs.first()
             .ok_or_else(|| format!("Failed to resolve host: {}", host))?;
 
         // Establish QUIC connection
@@ -219,8 +217,9 @@ impl HTTP3Downloader {
             self.monitor.set_total_bytes(total);
         }
 
-        // Create output file
-        let mut file = create_download_file(&task.save_path, Some(total)).await?;
+        let overwrite_policy = self.base.config.as_ref().unwrap().read().await.overwrite_policy;
+        // 临时文件 + 原子 rename
+        let mut staged = StagedFile::create(&task.save_path, Some(total), overwrite_policy).await?;
 
         // Stream response body
         let mut downloaded: i64 = 0;
@@ -245,7 +244,7 @@ impl HTTP3Downloader {
                     return Err(format!("HTTP/3 response exceeded expected size ({} bytes)", cap).into());
                 }
                 let chunk = data.chunk()[..chunk_len].to_vec();
-                file.write_all(&chunk).await
+                staged.file_mut().write_all(&chunk).await
                     .map_err(|e| format!("Failed to write file: {}", e))?;
                 data.advance(chunk_len);
                 downloaded += chunk_len as i64;
@@ -257,6 +256,7 @@ impl HTTP3Downloader {
             return Err(format!("HTTP/3 download incomplete: {}/{} bytes", downloaded, total).into());
         }
 
+        staged.commit(overwrite_policy).await?;
         eprintln!("HTTP/3 download complete: {:.2} MB", downloaded as f64 / 1024.0 / 1024.0);
         Ok(())
     }
@@ -272,6 +272,10 @@ impl Downloader for HTTP3Downloader {
             .cancel_token
             .clone()
             .unwrap_or_else(tokio_util::sync::CancellationToken::new);
+        {
+            let overwrite_policy = config.read().await.overwrite_policy;
+            check_target_for_write(&task.save_path, overwrite_policy)?;
+        }
 
         match self.download_h3(task).await {
             Ok(()) => Ok(()),

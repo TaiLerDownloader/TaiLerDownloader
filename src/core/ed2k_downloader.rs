@@ -6,7 +6,7 @@ use tokio::sync::RwLock;
 use super::downloader_interface::{Downloader, BaseDownloader};
 use super::downloader::{DownloadTask, DownloadConfig};
 use super::performance_monitor::PerformanceMonitor;
-use super::file_utils::{create_download_file, validate_file_size, validate_save_path, MAX_FILE_SIZE};
+use super::file_utils::{check_target_for_write, validate_file_size, validate_save_path, StagedFile, MAX_FILE_SIZE};
 
 const ED2K_RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -111,6 +111,10 @@ impl Downloader for ED2KDownloader {
         let ed2k_info = Self::parse_ed2k_url(&task.url)
             .map_err(|e| format!("Failed to parse ED2K URL: {}", e))?;
         validate_save_path(&task.save_path)?;
+        {
+            let overwrite_policy = self.base.config.as_ref().unwrap().read().await.overwrite_policy;
+            check_target_for_write(&task.save_path, overwrite_policy)?;
+        }
         let expected_size = i64::try_from(ed2k_info.size)
             .map_err(|_| format!("ED2K file size too large: {}", ed2k_info.size))?;
         validate_file_size(expected_size)
@@ -129,7 +133,7 @@ impl Downloader for ED2KDownloader {
             .clone()
             .unwrap_or_else(tokio_util::sync::CancellationToken::new);
         let proxy = super::http_downloader::current_proxy(&config).await;
-        let client = super::http_downloader::get_client(proxy.as_deref()).await?;
+        let client = super::http_downloader::get_client_for_config(&config, proxy.as_deref()).await?;
 
         // Build HTTP gateway URL (lyoko.io ED2K gateway)
         let gateway_url = format!("https://ed2k.lyoko.io/hash/{}", ed2k_info.hash);
@@ -172,7 +176,8 @@ impl Downloader for ED2KDownloader {
         };
         self.monitor.set_total_bytes(total);
 
-        let mut file = create_download_file(&task.save_path, Some(total)).await?;
+        let overwrite_policy = self.base.config.as_ref().unwrap().read().await.overwrite_policy;
+        let mut staged = StagedFile::create(&task.save_path, Some(total), overwrite_policy).await?;
 
         let mut stream = response.bytes_stream();
         let mut downloaded: i64 = 0;
@@ -200,7 +205,7 @@ impl Downloader for ED2KDownloader {
                     size_cap
                 ).into());
             }
-            file.write_all(&bytes).await
+            staged.file_mut().write_all(&bytes).await
                 .map_err(|e| format!("Write failed: {}", e))?;
             downloaded += bytes.len() as i64;
             self.monitor.add_bytes(bytes.len() as i64).await;
@@ -210,6 +215,7 @@ impl Downloader for ED2KDownloader {
             return Err(format!("ED2K download incomplete: {}/{} bytes", downloaded, expected_size).into());
         }
 
+        staged.commit(overwrite_policy).await?;
         eprintln!("ED2K download complete: {:.2} MB ({})",
             downloaded as f64 / 1024.0 / 1024.0, ed2k_info.name);
         Ok(())

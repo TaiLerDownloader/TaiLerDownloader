@@ -9,7 +9,7 @@ use tokio::sync::RwLock;
 use super::downloader_interface::{Downloader, BaseDownloader};
 use super::downloader::{DownloadTask, DownloadConfig};
 use super::performance_monitor::PerformanceMonitor;
-use super::file_utils::{create_download_file_sync, validate_file_size, validate_save_path};
+use super::file_utils::{check_target_for_write, validate_file_size, validate_save_path, StagedSyncFile};
 #[allow(unused_imports)]
 use suppaftp::FtpStream;
 #[allow(unused_imports)]
@@ -91,12 +91,15 @@ impl Downloader for FTPDownloader {
         let parsed_url = url::Url::parse(&task.url).map_err(|e| format!("Invalid FTP URL: {}", e))?;
         let host_policy = config.read().await.host_policy.clone();
         host_policy.validate_url(&parsed_url).await?;
+        let block_private = host_policy.block_private;
         let token = config
             .read()
             .await
             .cancel_token
             .clone()
             .unwrap_or_else(tokio_util::sync::CancellationToken::new);
+        let overwrite_policy = config.read().await.overwrite_policy;
+        check_target_for_write(&save_path, overwrite_policy)?;
 
         eprintln!("FTP connecting: {} (user: {})", addr, username);
 
@@ -106,13 +109,26 @@ impl Downloader for FTPDownloader {
             use suppaftp::FtpStream;
 
             let socket_addr = Self::resolve_addr(&addr)?;
+            if block_private && super::downloader::HostPolicy::is_private_ip(socket_addr.ip()) {
+                return Err(format!(
+                    "FTP host resolves to private IP {} (blocked by host policy)",
+                    socket_addr.ip()
+                ));
+            }
             let stream = std::net::TcpStream::connect_timeout(&socket_addr, Duration::from_secs(15))
                 .map_err(|e| format!("FTP connection failed: {}", e))?;
             let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
             let mut ftp = FtpStream::connect_with_stream(stream)
                 .map_err(|e| format!("FTP connection failed: {}", e))?;
-            ftp = ftp.passive_stream_builder(|data_addr| {
+            ftp = ftp.passive_stream_builder(move |data_addr| {
+                // 防止 FTP PASV 响应把数据连接重定向到私网地址（FTP bounce / SSRF）
+                if block_private && super::downloader::HostPolicy::is_private_ip(data_addr.ip()) {
+                    return Err(suppaftp::FtpError::ConnectionError(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("FTP data address {} is private (blocked by host policy)", data_addr),
+                    )));
+                }
                 let stream = std::net::TcpStream::connect_timeout(&data_addr, Duration::from_secs(15))
                     .map_err(suppaftp::FtpError::ConnectionError)?;
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
@@ -139,8 +155,8 @@ impl Downloader for FTPDownloader {
             eprintln!("FTP file size: {} bytes ({:.2} MB)",
                 file_size, file_size as f64 / 1024.0 / 1024.0);
 
-            // Create output file
-            let mut file = create_download_file_sync(&save_path, Some(file_size))?;
+            // 临时文件 + 原子 rename
+            let mut file = StagedSyncFile::create(&save_path, Some(file_size), overwrite_policy)?;
 
             // Use retr callback for streaming download
             let start_time = Instant::now();
@@ -186,6 +202,7 @@ impl Downloader for FTPDownloader {
             if downloaded != file_size {
                 return Err(format!("FTP download incomplete: {}/{} bytes", downloaded, file_size));
             }
+            file.commit(overwrite_policy)?;
 
             Ok((downloaded, elapsed))
         }).await.map_err(|e| format!("FTP download thread error: {}", e))?;

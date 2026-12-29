@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use super::downloader::{HSDownloader, DownloadTask, DownloadConfig, Event, EventType, HostPolicy, UA};
 use super::send_message::send_message;
@@ -52,16 +52,131 @@ pub(crate) fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn get_downloaders() -> &'static Mutex<HashMap<i32, Arc<HSDownloader>>> {
-    static DOWNLOADERS: once_cell::sync::Lazy<Mutex<HashMap<i32, Arc<HSDownloader>>>> =
-        once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
-    &DOWNLOADERS
+/// 已释放句柄的墓碑记录上限：用于检测重复释放（double free）与释放后使用（use-after-free）
+const MAX_RETIRED_HANDLES: usize = 4096;
+/// 追踪由 FFI 分配并交给宿主的字符串指针上限，用于检测重复 free_string
+const MAX_TRACKED_FFI_STRINGS: usize = 65_536;
+
+struct HandleRegistry {
+    next_id: i32,
+    active: HashMap<i32, Arc<HSDownloader>>,
+    retired: VecDeque<i32>,
+    retired_set: HashSet<i32>,
 }
 
-fn get_downloader_id() -> &'static Mutex<i32> {
-    static DOWNLOADER_ID: once_cell::sync::Lazy<Mutex<i32>> =
-        once_cell::sync::Lazy::new(|| Mutex::new(0));
-    &DOWNLOADER_ID
+static HANDLE_REGISTRY: once_cell::sync::Lazy<Mutex<HandleRegistry>> =
+    once_cell::sync::Lazy::new(|| {
+        Mutex::new(HandleRegistry {
+            next_id: 0,
+            active: HashMap::new(),
+            retired: VecDeque::new(),
+            retired_set: HashSet::new(),
+        })
+    });
+
+/// 注册下载器句柄，返回单调递增的正整数 ID（不破坏既有导出语义）
+pub(crate) fn register_downloader(downloader: Arc<HSDownloader>) -> i32 {
+    let mut reg = lock_or_recover(&HANDLE_REGISTRY);
+    let next = reg.next_id.wrapping_add(1);
+    reg.next_id = if next <= 0 { 1 } else { next };
+    let id = reg.next_id;
+    reg.active.insert(id, downloader);
+    id
+}
+
+/// 查找活跃句柄；若句柄已释放则记录安全告警（不触发 UB）
+pub(crate) fn lookup_downloader(id: i32) -> Option<Arc<HSDownloader>> {
+    let reg = lock_or_recover(&HANDLE_REGISTRY);
+    if let Some(d) = reg.active.get(&id) {
+        return Some(d.clone());
+    }
+    if reg.retired_set.contains(&id) {
+        eprintln!("[SECURITY] use-after-release of downloader handle {}", id);
+    }
+    None
+}
+
+/// 释放句柄；重复释放会被识别并记录告警（不破坏幂等返回 0 的兼容语义）
+pub(crate) fn remove_downloader(id: i32) -> Option<Arc<HSDownloader>> {
+    let mut reg = lock_or_recover(&HANDLE_REGISTRY);
+    if let Some(d) = reg.active.remove(&id) {
+        if reg.retired_set.len() >= MAX_RETIRED_HANDLES {
+            if let Some(old) = reg.retired.pop_front() {
+                reg.retired_set.remove(&old);
+            }
+        }
+        reg.retired.push_back(id);
+        reg.retired_set.insert(id);
+        return Some(d);
+    }
+    if reg.retired_set.contains(&id) {
+        eprintln!("[SECURITY] double release of downloader handle {}", id);
+    }
+    None
+}
+
+#[cfg(test)]
+pub(crate) fn handle_state(id: i32) -> &'static str {
+    let reg = lock_or_recover(&HANDLE_REGISTRY);
+    if reg.active.contains_key(&id) {
+        "active"
+    } else if reg.retired_set.contains(&id) {
+        "retired"
+    } else {
+        "unknown"
+    }
+}
+
+struct FfiStringRegistry {
+    tracked: HashSet<usize>,
+    order: VecDeque<usize>,
+}
+
+static FFI_STRINGS: once_cell::sync::Lazy<Mutex<FfiStringRegistry>> =
+    once_cell::sync::Lazy::new(|| {
+        Mutex::new(FfiStringRegistry {
+            tracked: HashSet::new(),
+            order: VecDeque::new(),
+        })
+    });
+
+fn register_ffi_string(ptr: *mut std::ffi::c_char) {
+    let mut reg = lock_or_recover(&FFI_STRINGS);
+    let addr = ptr as usize;
+    if reg.tracked.insert(addr) {
+        reg.order.push_back(addr);
+    }
+    // 超出上限时放弃追踪最旧指针（宁可少量泄漏，也不误释放未知指针）
+    while reg.order.len() > MAX_TRACKED_FFI_STRINGS {
+        if let Some(old) = reg.order.pop_front() {
+            reg.tracked.remove(&old);
+        }
+    }
+}
+
+/// 仅当指针由本库分配且尚未释放时返回 true；否则视为野指针/重复释放
+fn take_ffi_string(ptr: *mut std::ffi::c_char) -> bool {
+    let mut reg = lock_or_recover(&FFI_STRINGS);
+    let addr = ptr as usize;
+    if reg.tracked.remove(&addr) {
+        // order 中残留项在下次清理或查找时无影响，允许惰性清理
+        if reg.order.len() > MAX_TRACKED_FFI_STRINGS * 2 {
+            let FfiStringRegistry { tracked, order } = &mut *reg;
+            order.retain(|a| tracked.contains(a));
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// 分配一个经追踪的 C 字符串，供宿主通过 free_string 释放
+fn into_tracked_c_string(value: String) -> *mut std::ffi::c_char {
+    let c_string = std::ffi::CString::new(value)
+        .unwrap_or_else(|_| std::ffi::CString::new("{}").expect("static string has no NUL"));
+    let ptr = c_string.into_raw();
+    register_ffi_string(ptr);
+    ptr
 }
 
 /// FFI 边界 panic 兜底：捕获 Rust panic，避免跨越 extern "C"/JNI 边界导致进程 abort。
@@ -180,19 +295,7 @@ fn parse_headers_json(headers_json: *const i8) -> Result<HashMap<String, String>
 
 fn create_downloader_from_config(config: DownloadConfig) -> (i32, Arc<HSDownloader>) {
     let downloader = Arc::new(HSDownloader::new(config));
-
-    let downloader_id = {
-        let mut id = lock_or_recover(get_downloader_id());
-        let next = id.wrapping_add(1);
-        *id = if next <= 0 { 1 } else { next };
-        *id
-    };
-
-    {
-        let mut downloaders = lock_or_recover(get_downloaders());
-        downloaders.insert(downloader_id, downloader.clone());
-    }
-
+    let downloader_id = register_downloader(downloader.clone());
     (downloader_id, downloader)
 }
 
@@ -429,12 +532,7 @@ fn get_downloader_impl(
 fn start_download_id_impl(id: i32) -> i32 {
     output_license_once();
 
-    let downloader = {
-        let downloaders = lock_or_recover(get_downloaders());
-        downloaders.get(&id).cloned()
-    };
-
-    match downloader {
+    match lookup_downloader(id) {
         Some(d) => {
             spawn_run(d, false);
             0
@@ -446,12 +544,7 @@ fn start_download_id_impl(id: i32) -> i32 {
 fn start_multiple_downloads_id_impl(id: i32) -> i32 {
     output_license_once();
 
-    let downloader = {
-        let downloaders = lock_or_recover(get_downloaders());
-        downloaders.get(&id).cloned()
-    };
-
-    match downloader {
+    match lookup_downloader(id) {
         Some(d) => {
             spawn_run(d, true);
             0
@@ -463,12 +556,7 @@ fn start_multiple_downloads_id_impl(id: i32) -> i32 {
 fn pause_download_impl(id: i32) -> i32 {
     output_license_once();
 
-    let downloader = {
-        let downloaders = lock_or_recover(get_downloaders());
-        downloaders.get(&id).cloned()
-    };
-
-    match downloader {
+    match lookup_downloader(id) {
         Some(d) => {
             block_on(async {
                 d.pause_download().await;
@@ -485,12 +573,7 @@ fn pause_download_impl(id: i32) -> i32 {
 fn resume_download_impl(id: i32) -> i32 {
     output_license_once();
 
-    let downloader = {
-        let downloaders = lock_or_recover(get_downloaders());
-        downloaders.get(&id).cloned()
-    };
-
-    match downloader {
+    match lookup_downloader(id) {
         Some(d) => {
             if d.is_running() {
                 return -1;
@@ -507,12 +590,7 @@ fn resume_download_impl(id: i32) -> i32 {
 fn stop_download_impl(id: i32) -> i32 {
     output_license_once();
 
-    let downloader = {
-        let mut downloaders = lock_or_recover(get_downloaders());
-        downloaders.remove(&id)
-    };
-
-    match downloader {
+    match remove_downloader(id) {
         Some(d) => {
             let result = block_on(async {
                 d.stop_download().await
@@ -532,12 +610,7 @@ fn stop_download_impl(id: i32) -> i32 {
 fn set_speed_limit_impl(id: i32, speed_limit_bps: u64) -> i32 {
     output_license_once();
 
-    let downloader = {
-        let downloaders = lock_or_recover(get_downloaders());
-        downloaders.get(&id).cloned()
-    };
-
-    match downloader {
+    match lookup_downloader(id) {
         Some(d) => {
             block_on(async {
                 d.config.write().await.speed_limit_bps = speed_limit_bps;
@@ -551,12 +624,7 @@ fn set_speed_limit_impl(id: i32, speed_limit_bps: u64) -> i32 {
 fn set_proxy_impl(id: i32, proxy_url: *const i8) -> i32 {
     output_license_once();
 
-    let downloader = {
-        let downloaders = lock_or_recover(get_downloaders());
-        downloaders.get(&id).cloned()
-    };
-
-    match downloader {
+    match lookup_downloader(id) {
         Some(d) => {
             let raw_proxy = match read_c_string_bounded(proxy_url, 2048) {
                 Ok(v) => v,
@@ -589,12 +657,7 @@ fn set_proxy_impl(id: i32, proxy_url: *const i8) -> i32 {
 fn set_retry_config_impl(id: i32, max_retries: u32, retry_delay_ms: u64, max_retry_delay_ms: u64) -> i32 {
     output_license_once();
 
-    let downloader = {
-        let downloaders = lock_or_recover(get_downloaders());
-        downloaders.get(&id).cloned()
-    };
-
-    match downloader {
+    match lookup_downloader(id) {
         Some(d) => {
             block_on(async {
                 let mut config = d.config.write().await;
@@ -611,12 +674,7 @@ fn set_retry_config_impl(id: i32, max_retries: u32, retry_delay_ms: u64, max_ret
 fn get_performance_stats_impl(id: i32) -> *mut std::ffi::c_char {
     output_license_once();
 
-    let downloader = {
-        let downloaders = lock_or_recover(get_downloaders());
-        downloaders.get(&id).cloned()
-    };
-
-    match downloader {
+    match lookup_downloader(id) {
         Some(d) => {
             let stats = block_on(async {
                 d.get_snapshot("").await
@@ -625,21 +683,26 @@ fn get_performance_stats_impl(id: i32) -> *mut std::ffi::c_char {
             match stats {
                 Some(s) => {
                     let json = serde_json::to_string(&s).unwrap_or_default();
-                    let c_string = std::ffi::CString::new(json).unwrap_or_default();
-                    c_string.into_raw() as *mut std::ffi::c_char
+                    into_tracked_c_string(json)
                 }
-                None => std::ffi::CString::new("{}").unwrap().into_raw() as *mut std::ffi::c_char,
+                None => into_tracked_c_string("{}".to_string()),
             }
         }
-        None => std::ffi::CString::new("{}").unwrap().into_raw() as *mut std::ffi::c_char,
+        None => into_tracked_c_string("{}".to_string()),
     }
 }
 
 fn free_string_impl(s: *mut std::ffi::c_char) {
     output_license_once();
 
-    if !s.is_null() {
+    if s.is_null() {
+        return;
+    }
+    if take_ffi_string(s) {
         unsafe { drop(std::ffi::CString::from_raw(s)) };
+    } else {
+        // 野指针或重复释放：忽略而不是 UB，避免进程崩溃/堆损坏
+        eprintln!("[SECURITY] free_string ignored unknown or already-freed pointer {:p}", s);
     }
 }
 
@@ -668,11 +731,7 @@ fn set_host_allowlist_impl(id: i32, allowlist_json: *const i8) -> i32 {
             return -1;
         }
     };
-    let downloader = {
-        let downloaders = lock_or_recover(get_downloaders());
-        downloaders.get(&id).cloned()
-    };
-    match downloader {
+    match lookup_downloader(id) {
         Some(d) => {
             block_on(async {
                 let mut cfg = d.config.write().await;
@@ -687,14 +746,31 @@ fn set_host_allowlist_impl(id: i32, allowlist_json: *const i8) -> i32 {
 /// 是否禁止访问环回/私网/链路本地等私有地址
 fn set_block_private_hosts_impl(id: i32, block_private: bool) -> i32 {
     output_license_once();
-    let downloader = {
-        let downloaders = lock_or_recover(get_downloaders());
-        downloaders.get(&id).cloned()
-    };
-    match downloader {
+    match lookup_downloader(id) {
         Some(d) => {
             block_on(async {
                 d.config.write().await.host_policy.block_private = block_private;
+            });
+            0
+        }
+        None => -1,
+    }
+}
+
+/// 设置目标文件已存在时的覆盖策略（0=原子覆盖，1=已存在则失败）
+fn set_overwrite_policy_impl(id: i32, policy_code: i32) -> i32 {
+    output_license_once();
+    let policy = match super::file_utils::OverwritePolicy::from_code(policy_code) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("overwrite policy 无效: {}", e);
+            return -1;
+        }
+    };
+    match lookup_downloader(id) {
+        Some(d) => {
+            block_on(async {
+                d.config.write().await.overwrite_policy = policy;
             });
             0
         }
@@ -828,6 +904,231 @@ mod tests {
         assert_eq!(set_host_allowlist(id, std::ptr::null()), 0);
         assert_eq!(stop_download(id), 0);
     }
+
+    #[test]
+    fn test_set_overwrite_policy_ffi() {
+        let tasks = CString::new(
+            r#"[{"url":"http://127.0.0.1:1/x.bin","save_path":"/tmp/tld_ffi_test3.bin","show_name":"x","id":"1"}]"#,
+        ).unwrap();
+        let id = get_downloader(
+            tasks.as_ptr(), 1, 1, 1, 0, false,
+            std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(),
+        );
+        assert!(id > 0);
+        assert_eq!(set_overwrite_policy(id, 0), 0);
+        assert_eq!(set_overwrite_policy(id, 1), 0);
+        assert_eq!(set_overwrite_policy(id, 2), -1);
+        assert_eq!(set_overwrite_policy(id, -1), -1);
+        assert_eq!(set_overwrite_policy(999_999_999, 0), -1);
+        assert_eq!(stop_download(id), 0);
+    }
+
+    fn make_test_downloader_json(save_path: &str) -> CString {
+        CString::new(format!(
+            r#"[{{"url":"http://127.0.0.1:1/never.bin","save_path":"{}","show_name":"x","id":"1"}}]"#,
+            save_path
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn test_handle_registry_detects_double_release_and_use_after_release() {
+        let tasks = make_test_downloader_json("/tmp/tld_ffi_registry.bin");
+        let id = get_downloader(
+            tasks.as_ptr(), 1, 1, 1, 0, false,
+            std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(),
+        );
+        assert!(id > 0);
+        assert_eq!(handle_state(id), "active");
+
+        assert_eq!(stop_download(id), 0);
+        assert_eq!(handle_state(id), "retired");
+
+        // 重复释放：保持幂等返回 0，但注册表仍识别为已释放（日志告警）
+        assert_eq!(stop_download(id), 0);
+        assert_eq!(handle_state(id), "retired");
+
+        // 释放后使用：其他操作应被拒绝，避免误用已释放句柄
+        assert_eq!(start_download_id(id), -1);
+        assert_eq!(start_multiple_downloads_id(id), -1);
+        assert_eq!(set_speed_limit(id, 1024), -1);
+        assert_eq!(set_retry_config(id, 1, 1, 1), -1);
+        assert_eq!(set_block_private_hosts(id, true), -1);
+        assert_eq!(set_overwrite_policy(id, 0), -1);
+        assert_eq!(resume_download(id), -1);
+        // pause 对不存在句柄保持历史兼容返回 0，并记录 use-after-release 告警
+        assert_eq!(pause_download(id), 0);
+    }
+
+    #[test]
+    fn test_free_string_ignores_double_and_foreign_free() {
+        let tasks = make_test_downloader_json("/tmp/tld_ffi_string.bin");
+        let id = get_downloader(
+            tasks.as_ptr(), 1, 1, 1, 0, false,
+            std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(),
+        );
+        assert!(id > 0);
+        let ptr = get_performance_stats(id);
+        assert!(!ptr.is_null());
+        free_string(ptr);
+        // 重复释放不应崩溃或造成堆破坏（注册表拦截）
+        free_string(ptr);
+
+        // 非本库分配的指针不应被 free，原内容保持完好
+        let foreign = CString::new("foreign-pointer").unwrap().into_raw();
+        free_string(foreign);
+        let foreign_back = unsafe { CString::from_raw(foreign) };
+        assert_eq!(foreign_back.to_str().unwrap(), "foreign-pointer");
+        assert_eq!(stop_download(id), 0);
+    }
+
+    #[test]
+    fn test_concurrent_create_and_destroy() {
+        let mut handles = Vec::new();
+        for thread_idx in 0..8 {
+            handles.push(std::thread::spawn(move || {
+                for iter in 0..25 {
+                    let path = format!("/tmp/tld_concurrent_{}_{}.bin", thread_idx, iter);
+                    let tasks = make_test_downloader_json(&path);
+                    let id = get_downloader(
+                        tasks.as_ptr(), 1, 1, 1, 0, false,
+                        std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(),
+                    );
+                    assert!(id > 0);
+                    // 并发 stop 同一句柄验证双重释放防护
+                    assert_eq!(stop_download(id), 0);
+                    assert_eq!(stop_download(id), 0);
+                    assert_eq!(handle_state(id), "retired");
+                    assert_eq!(start_download_id(id), -1);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("并发创建/销毁线程不应 panic");
+        }
+    }
+
+    static REENTRY_ID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    static REENTRY_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    extern "C" fn reentrant_callback(event: *const std::ffi::c_char, _data: *const std::ffi::c_char) {
+        if event.is_null() {
+            return;
+        }
+        let event_str = unsafe { std::ffi::CStr::from_ptr(event) }.to_string_lossy();
+        if event_str.contains("\"startOne\"") || event_str.contains("\"start\"") {
+            REENTRY_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let id = REENTRY_ID.load(std::sync::atomic::Ordering::SeqCst);
+            if id > 0 {
+                // 在回调内重入 FFI：修改限速并请求停止
+                let _ = set_speed_limit(id, 0);
+                let _ = stop_download(id);
+            }
+        }
+    }
+
+    fn spawn_tiny_http_server() -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let body = b"hello-reentrancy-body";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        });
+        format!("http://{}/file.bin", addr)
+    }
+
+    #[test]
+    fn test_callback_reentrancy_does_not_deadlock() {
+        let _serial = super::super::send_message::CALLBACK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let url = spawn_tiny_http_server();
+        let save = format!("/tmp/tld_reentry_{}.bin", std::process::id());
+        let _ = std::fs::remove_file(&save);
+        REENTRY_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
+        REENTRY_ID.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        let tasks = CString::new(format!(
+            r#"[{{"url":"{}","save_path":"{}","show_name":"x","id":"1"}}]"#,
+            url, save
+        ))
+        .unwrap();
+        let cb = reentrant_callback as *const () as usize;
+        let id = get_downloader(
+            tasks.as_ptr(), 1, 1, 1, cb, false,
+            std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(),
+        );
+        assert!(id > 0);
+        REENTRY_ID.store(id, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(start_download_id(id), 0);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while REENTRY_COUNT.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            REENTRY_COUNT.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "回调应被触发并重入 FFI"
+        );
+        // 回调内 stop 应最终释放句柄
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while handle_state(id) == "active" && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(handle_state(id), "retired", "回调内 stop 应完成且不产生死锁");
+        let _ = std::fs::remove_file(&save);
+    }
+
+    #[test]
+    fn test_pause_resume_stop_race_no_deadlock() {
+        let tasks = make_test_downloader_json("/tmp/tld_ffi_race.bin");
+        let id = get_downloader(
+            tasks.as_ptr(), 1, 1, 1, 0, false,
+            std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(),
+        );
+        assert!(id > 0);
+        assert_eq!(set_retry_config(id, 5, 500, 1000), 0);
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let mut handles = Vec::new();
+        for kind in 0..4 {
+            let stop_flag = stop_flag.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..30 {
+                    if stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    match kind {
+                        0 => { let _ = start_download_id(id); }
+                        1 => { let _ = pause_download(id); }
+                        2 => { let _ = resume_download(id); }
+                        _ => { let _ = set_speed_limit(id, 1024); }
+                    }
+                    std::thread::yield_now();
+                }
+            }));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert_eq!(stop_download(id), 0);
+        stop_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        for h in handles {
+            h.join().expect("竞态操作线程不应 panic");
+        }
+        assert_eq!(handle_state(id), "retired");
+    }
 }
 
 // ── C ABI 导出包装：统一 catch_unwind，保证 panic 不跨越 FFI 边界 ──
@@ -929,4 +1230,9 @@ pub extern "C" fn set_host_allowlist(id: i32, allowlist_json: *const i8) -> i32 
 #[unsafe(no_mangle)]
 pub extern "C" fn set_block_private_hosts(id: i32, block_private: bool) -> i32 {
     ffi_guard(-1, || set_block_private_hosts_impl(id, block_private))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn set_overwrite_policy(id: i32, policy_code: i32) -> i32 {
+    ffi_guard(-1, || set_overwrite_policy_impl(id, policy_code))
 }

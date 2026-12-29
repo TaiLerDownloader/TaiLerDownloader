@@ -10,6 +10,7 @@ use super::websocket_client::WebSocketClient;
 use super::socket_client::SocketClient;
 use super::send_message::send_message;
 use super::performance_monitor::PerformanceMonitor;
+use super::file_utils::OverwritePolicy;
 
 pub const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -48,7 +49,7 @@ impl HostPolicy {
         Ok(HostPolicy { allowlist: normalized, block_private: false })
     }
 
-    fn normalize_host(host: &str) -> String {
+    pub(crate) fn normalize_host(host: &str) -> String {
         host.trim()
             .trim_start_matches('[')
             .trim_end_matches(']')
@@ -143,7 +144,7 @@ impl HostPolicy {
         let port = url.port_or_known_default().unwrap_or(80);
         match tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            tokio::net::lookup_host((host, port)),
+            tokio::net::lookup_host((Self::normalize_host(host), port)),
         ).await {
             Ok(Ok(addrs)) => {
                 for addr in addrs {
@@ -160,6 +161,39 @@ impl HostPolicy {
             }
         }
         Ok(())
+    }
+
+    /// 校验主机并解析为经过策略检查的 SocketAddr 列表（供非 HTTP 回调等直连场景使用）
+    pub async fn resolve_checked(&self, host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>, String> {
+        self.validate_host(host)?;
+        let normalized = Self::normalize_host(host);
+        if let Ok(ip) = normalized.parse::<IpAddr>() {
+            if self.block_private && Self::is_private_ip(ip) {
+                return Err(format!("host '{}' resolves to a private IP address", host));
+            }
+            return Ok(vec![std::net::SocketAddr::new(ip, port)]);
+        }
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::net::lookup_host((normalized.as_str(), port)),
+        ).await {
+            Ok(Ok(addrs)) => {
+                let addrs: Vec<std::net::SocketAddr> = addrs.collect();
+                if addrs.is_empty() {
+                    return Err(format!("host '{}' did not resolve to any address", host));
+                }
+                if self.block_private {
+                    for addr in &addrs {
+                        if Self::is_private_ip(addr.ip()) {
+                            return Err(format!("host '{}' resolves to private IP {}", host, addr.ip()));
+                        }
+                    }
+                }
+                Ok(addrs)
+            }
+            Ok(Err(e)) => Err(format!("failed to resolve host '{}': {}", host, e)),
+            Err(_) => Err(format!("DNS resolution timed out while checking host '{}'", host)),
+        }
     }
 }
 
@@ -204,6 +238,8 @@ pub struct DownloadConfig {
     pub cancel_token: Option<tokio_util::sync::CancellationToken>,
     /// 出站主机白名单 / 私有地址封禁策略
     pub host_policy: HostPolicy,
+    /// 目标文件已存在时的覆盖策略（默认原子覆盖）
+    pub overwrite_policy: OverwritePolicy,
 }
 
 impl DownloadConfig {
@@ -239,6 +275,7 @@ impl DownloadConfig {
             resume_state: Arc::new(std::sync::Mutex::new(HashMap::new())),
             cancel_token: None,
             host_policy: HostPolicy::default(),
+            overwrite_policy: OverwritePolicy::default(),
         }
     }
 }
@@ -350,19 +387,29 @@ impl HSDownloader {
 
     pub fn new(config: DownloadConfig) -> Self {
         let monitor = config.monitor.clone();
+        let use_callback_url = config.use_callback_url;
+        let callback_url = config.callback_url.clone();
+        let use_socket = config.use_socket.unwrap_or(false);
+        let config = Arc::new(RwLock::new(config));
+
         let mut ws_client = None;
         let mut socket_client = None;
 
-        if config.use_callback_url {
-            if let Some(ref callback_url) = config.callback_url {
-                let use_socket = config.use_socket.unwrap_or(false);
+        if use_callback_url {
+            if let Some(callback_url) = callback_url {
+                // 回调客户端持有共享配置，在实际发起连接时读取最新的 HostPolicy；
+                // 连接推迟到 start_run 时启动，确保调用方已在启动前配置好主机策略。
                 #[cfg(feature = "socket")]
                 if use_socket {
-                    socket_client = Some(Arc::new(tokio::sync::Mutex::new(SocketClient::new(callback_url.clone()))));
+                    socket_client = Some(Arc::new(tokio::sync::Mutex::new(
+                        SocketClient::new(callback_url.clone(), config.clone()),
+                    )));
                 }
                 #[cfg(feature = "websocket")]
                 if !use_socket {
-                    ws_client = Some(Arc::new(tokio::sync::Mutex::new(WebSocketClient::new(callback_url.clone()))));
+                    ws_client = Some(Arc::new(tokio::sync::Mutex::new(
+                        WebSocketClient::new(callback_url, config.clone()),
+                    )));
                 }
                 #[cfg(not(feature = "websocket"))]
                 let _ = !use_socket;
@@ -370,8 +417,6 @@ impl HSDownloader {
                 let _ = use_socket;
             }
         }
-
-        let config = Arc::new(RwLock::new(config));
 
         HSDownloader {
             config,
@@ -471,6 +516,16 @@ impl HSDownloader {
             self.running.store(false, Ordering::SeqCst);
             self.run_notify.notify_waiters();
             return Ok(());
+        }
+
+        // 启动远程回调客户端（延迟到此时，确保已验证并应用当前 HostPolicy）
+        #[cfg(feature = "websocket")]
+        if let Some(ref ws_client) = self.ws_client {
+            ws_client.lock().await.start();
+        }
+        #[cfg(feature = "socket")]
+        if let Some(ref socket_client) = self.socket_client {
+            socket_client.lock().await.start();
         }
 
         if !resume {

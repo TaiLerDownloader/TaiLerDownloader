@@ -1,0 +1,27 @@
+# cargo-deny 依赖策略配置（CI 在临时 lockfile 上执行 advisories/bans/sources 检查）
+# 说明：仓库不提交 Cargo.lock，构建/测试不加 --locked。
+
+[graph]
+targets = []
+
+[advisories]
+version = 2
+ignore = []
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+highlight = "all"
+deny = [
+    # 已由 [patch.crates-io] 替换/固定的问题依赖，防止回退
+    { name = "chrono", reason = "RUSTSEC-2026-0543：已通过 vendor 补丁移除对 chrono 的依赖" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = [
+    "https://github.com/zerx-lab/librqbit-dualstack-sockets",
+    "https://github.com/ikatson/librqbit-utp",
+]

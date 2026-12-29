@@ -85,7 +85,7 @@ async fn probe_h3_support(url: &str, config: &Arc<RwLock<DownloadConfig>>, probe
     use std::time::Duration;
 
     let proxy = super::http_downloader::current_proxy(config).await;
-    let client = match super::http_downloader::get_client(proxy.as_deref()).await {
+    let client = match super::http_downloader::get_client_for_config(config, proxy.as_deref()).await {
         Ok(c) => c,
         Err(_) => return false,
     };

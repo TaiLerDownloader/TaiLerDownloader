@@ -1,7 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
-use tokio::fs::OpenOptions;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{mpsc, RwLock};
 use futures::StreamExt;
@@ -9,9 +8,9 @@ use reqwest::{Client, header::{HeaderMap, HeaderValue, CONTENT_LENGTH, CONTENT_R
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use super::downloader_interface::{Downloader, BaseDownloader};
-use super::downloader::{DownloadTask, DownloadChunk, DownloadConfig, RateLimiter, UA};
+use super::downloader::{DownloadTask, DownloadChunk, DownloadConfig, HostPolicy, RateLimiter, UA};
 use super::performance_monitor::PerformanceMonitor;
-use super::file_utils::{create_download_file, validate_file_size, validate_save_path};
+use super::file_utils::{check_target_for_write, create_download_file, open_download_file_rw, validate_file_size, validate_save_path, OverwritePolicy, StagedFile};
 
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// 等待响应头的超时时间，防止服务端接受连接后长时间不返回响应
@@ -156,12 +155,62 @@ pub(crate) async fn send_request_with_redirects(
     }
 }
 
-/// 获取可复用的 HTTP Client（Chrome 133 TLS 指纹），支持可选代理
-pub(crate) async fn get_client(proxy_url: Option<&str>) -> Result<Client, Box<dyn std::error::Error + Send + Sync>> {
-    let key = validate_proxy_url(proxy_url.unwrap_or(""))?;
+/// 在建立连接的真实 DNS 解析阶段应用私网封禁：
+/// 解析结果中只要包含私网/环回/链路本地等地址就整体拒绝（fail-closed），
+/// 从而消除“预校验解析”与“实际连接解析”之间的 DNS rebinding 窗口。
+struct PolicyAwareResolver {
+    block_private: bool,
+}
+
+async fn resolve_with_policy(
+    host: String,
+    block_private: bool,
+) -> Result<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>> {
+    let resolved = tokio::net::lookup_host((host.as_str(), 0))
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
+    let addrs: Vec<std::net::SocketAddr> = resolved.collect();
+    if addrs.is_empty() {
+        return Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            format!("DNS resolution for '{}' returned no addresses", host),
+        )) as Box<dyn std::error::Error + Send + Sync>);
+    }
+    if block_private {
+        for addr in &addrs {
+            if HostPolicy::is_private_ip(addr.ip()) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "host '{}' resolved to private IP {} (blocked by host policy)",
+                        host,
+                        addr.ip()
+                    ),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+        }
+    }
+    Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+}
+
+impl reqwest::dns::Resolve for PolicyAwareResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let block_private = self.block_private;
+        let host = name.as_str().to_string();
+        Box::pin(async move { resolve_with_policy(host, block_private).await })
+    }
+}
+
+/// 获取可复用的 HTTP Client（Chrome 133 TLS 指纹），按代理与私网封禁策略缓存
+pub(crate) async fn get_client_with_policy(
+    proxy_url: Option<&str>,
+    block_private: bool,
+) -> Result<Client, Box<dyn std::error::Error + Send + Sync>> {
+    let proxy_key = validate_proxy_url(proxy_url.unwrap_or(""))?;
+    let cache_key = format!("{}|block_private={}", proxy_key, block_private);
     {
         let cache = CLIENT_CACHE.lock().await;
-        if let Some(client) = cache.get(&key) {
+        if let Some(client) = cache.get(&cache_key) {
             return Ok(client.clone());
         }
     }
@@ -176,11 +225,12 @@ pub(crate) async fn get_client(proxy_url: Option<&str>) -> Result<Client, Box<dy
         .tcp_keepalive(Duration::from_secs(30))
         .tcp_nodelay(true)
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(PolicyAwareResolver { block_private })
         .no_proxy();
 
-    if !key.is_empty() {
-        let proxy = reqwest::Proxy::all(&key)
-            .map_err(|e| format!("Invalid proxy URL '{}': {}", key, e))?;
+    if !proxy_key.is_empty() {
+        let proxy = reqwest::Proxy::all(&proxy_key)
+            .map_err(|e| format!("Invalid proxy URL '{}': {}", proxy_key, e))?;
         builder = builder.proxy(proxy);
     }
 
@@ -191,8 +241,23 @@ pub(crate) async fn get_client(proxy_url: Option<&str>) -> Result<Client, Box<dy
             cache.remove(&evict_key);
         }
     }
-    cache.insert(key, client.clone());
+    cache.insert(cache_key, client.clone());
     Ok(client)
+}
+
+/// 根据配置中的主机策略获取 HTTP Client
+pub(crate) async fn get_client_for_config(
+    config: &Arc<RwLock<DownloadConfig>>,
+    proxy_url: Option<&str>,
+) -> Result<Client, Box<dyn std::error::Error + Send + Sync>> {
+    let block_private = config.read().await.host_policy.block_private;
+    get_client_with_policy(proxy_url, block_private).await
+}
+
+/// 向后兼容的客户端获取入口（不启用私网解析封禁）
+#[allow(dead_code)]
+pub(crate) async fn get_client(proxy_url: Option<&str>) -> Result<Client, Box<dyn std::error::Error + Send + Sync>> {
+    get_client_with_policy(proxy_url, false).await
 }
 
 /// 构建统一请求头：默认头 + 自定义 UA + 全局 headers + 任务 headers（任务级覆盖全局级）
@@ -466,7 +531,7 @@ impl HTTPDownloader {
     async fn get_file_size(&self, task: &DownloadTask, token: &CancellationToken) -> Result<i64, Box<dyn std::error::Error + Send + Sync>> {
         let config = self.base.config.as_ref().unwrap();
         let proxy = current_proxy(config).await;
-        let client = get_client(proxy.as_deref()).await?;
+        let client = get_client_for_config(config, proxy.as_deref()).await?;
         let headers = build_request_headers(config, task, None).await?;
 
         let mut head_status: Option<reqwest::StatusCode> = None;
@@ -651,7 +716,7 @@ impl HTTPDownloader {
         let config = self.base.config.as_ref().unwrap().clone();
         let current_end = end_pos.load(Ordering::Relaxed);
         let proxy = current_proxy(&config).await;
-        let client = get_client(proxy.as_deref()).await?;
+        let client = get_client_for_config(&config, proxy.as_deref()).await?;
         let headers = build_request_headers(&config, task, Some((start, current_end))).await?;
 
         let response = send_request_with_redirects(
@@ -711,11 +776,11 @@ impl HTTPDownloader {
             }
         });
 
-        let mut writer = match OpenOptions::new().write(true).open(&task.save_path).await {
+        let mut writer = match open_download_file_rw(&task.save_path).await {
             Ok(w) => w,
             Err(e) => {
                 stop_watcher(&watcher_done, &watcher);
-                return Err(e.into());
+                return Err(e);
             }
         };
 
@@ -819,6 +884,7 @@ impl HTTPDownloader {
         client: Client,
         token: CancellationToken,
         limiter: Arc<RateLimiter>,
+        overwrite_policy: OverwritePolicy,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let config = self.base.config.as_ref().unwrap().clone();
         let mut request_headers = headers;
@@ -838,7 +904,8 @@ impl HTTPDownloader {
             return Err(format!("Bad status: {}", response.status()).into());
         }
 
-        let mut file = create_download_file(&task.save_path, Some(file_size)).await?;
+        // 临时文件 + 原子 rename：失败/取消时不会留下半截目标文件或覆盖已有文件
+        let mut staged = StagedFile::create(&task.save_path, Some(file_size), overwrite_policy).await?;
         let resume_state = { config.read().await.resume_state.clone() };
         if let Ok(mut rs) = resume_state.lock() {
             rs.remove(&task.save_path);
@@ -913,7 +980,7 @@ impl HTTPDownloader {
                             file_size
                         ).into());
                     }
-                    if let Err(e) = file.write_all(&bytes).await {
+                    if let Err(e) = staged.file_mut().write_all(&bytes).await {
                         stop_watcher(&watcher_done, &watcher);
                         return Err(e.into());
                     }
@@ -924,12 +991,12 @@ impl HTTPDownloader {
         }
 
         stop_watcher(&watcher_done, &watcher);
-        file.flush().await?;
 
         if downloaded != file_size {
             return Err(format!("download incomplete: {}/{} bytes", downloaded, file_size).into());
         }
 
+        staged.commit(overwrite_policy).await?;
         Ok(())
     }
 
@@ -1004,6 +1071,9 @@ impl Downloader for HTTPDownloader {
         let parsed_url = validate_http_url(&task.url)?;
         let policy = config.read().await.host_policy.clone();
         policy.validate_url(&parsed_url).await?;
+        let overwrite_policy = config.read().await.overwrite_policy;
+        // 在发起请求前拒绝 symlink 目标、目录目标以及 FailIfExists 下的已有目标
+        check_target_for_write(&task.save_path, overwrite_policy)?;
         let token = config
             .read()
             .await
@@ -1025,14 +1095,14 @@ impl Downloader for HTTPDownloader {
         self.monitor.set_total_bytes(file_size);
 
         let proxy = current_proxy(&config).await;
-        let client = get_client(proxy.as_deref()).await?;
+        let client = get_client_for_config(&config, proxy.as_deref()).await?;
         let headers = build_request_headers(&config, task, None).await?;
 
         let supports_range = self.check_range_support(task, &headers, &client, &token).await?;
         if !supports_range {
             eprintln!("Server does not support Range for {}, falling back to single connection download", task.url);
             return self
-                .download_single_stream(task, file_size, headers, client, token, Arc::new(RateLimiter::new()))
+                .download_single_stream(task, file_size, headers, client, token, Arc::new(RateLimiter::new()), overwrite_policy)
                 .await;
         }
 
@@ -1047,8 +1117,8 @@ impl Downloader for HTTPDownloader {
         if existing_ranges.is_empty() {
             let _ = create_download_file(&task.save_path, Some(file_size)).await?;
         } else {
-            // 断点续传：保留已有文件内容，不截断
-            let _ = OpenOptions::new().write(true).open(&task.save_path).await?;
+            // 断点续传：保留已有文件内容，不截断（仍拒绝符号链接）
+            let _ = open_download_file_rw(&task.save_path).await?;
         }
 
         let chunk_size = i64::try_from(chunk_size_mb.saturating_mul(1024 * 1024)).unwrap_or(i64::MAX);
@@ -1222,6 +1292,18 @@ impl HTTPDownloader {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn test_policy_aware_resolver_blocks_private_dns() {
+        // localhost 正常情况下解析到环回地址，应在建连解析阶段被拒绝（消除 DNS rebinding 窗口）
+        let blocked = resolve_with_policy("localhost".to_string(), true).await;
+        assert!(blocked.is_err(), "block_private 应拒绝解析到环回地址的主机名");
+        let allowed = resolve_with_policy("localhost".to_string(), false).await;
+        assert!(allowed.is_ok(), "未启用封禁时应正常解析");
+        // 公网 IP 字面量在封禁模式下仍可解析（validate_host 已在请求前拦截私网字面量）
+        let public_ip = resolve_with_policy("93.184.216.34".to_string(), true).await;
+        assert!(public_ip.is_ok());
+    }
 
     #[test]
     fn test_parse_content_range() {
