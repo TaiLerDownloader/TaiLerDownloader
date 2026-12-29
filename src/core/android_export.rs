@@ -33,7 +33,7 @@ fn get_downloader_id() -> &'static Mutex<i32> {
 
 #[cfg(feature = "android")]
 fn normalize_thread_count(thread_count: jint) -> usize {
-    if thread_count <= 0 { num_cpus::get() * 2 } else { thread_count as usize }
+    if thread_count <= 0 { (num_cpus::get() * 2).min(1024) } else { (thread_count as usize).min(1024) }
 }
 
 #[cfg(feature = "android")]
@@ -104,8 +104,7 @@ fn jstring_to_string(env: &mut EnvUnowned<'_>, jstr: &jni::objects::JString<'_>)
 ///
 /// 返回值: 下载器 ID，失败返回 -1
 #[cfg(feature = "android")]
-#[unsafe(no_mangle)]
-pub extern "C" fn Java_com_tthsd_TTHSDLibrary_startDownload<'local>(
+fn Java_com_tthsd_TTHSDLibrary_startDownload_impl<'local>(
     mut env: EnvUnowned<'local>,
     _class: JClass,
     tasks_json: jni::objects::JString<'local>,
@@ -190,8 +189,7 @@ pub extern "C" fn Java_com_tthsd_TTHSDLibrary_startDownload<'local>(
 
 /// JNI 函数: 创建下载器但不立即启动
 #[cfg(feature = "android")]
-#[unsafe(no_mangle)]
-pub extern "C" fn Java_com_tthsd_TTHSDLibrary_getDownloader<'local>(
+fn Java_com_tthsd_TTHSDLibrary_getDownloader_impl<'local>(
     mut env: EnvUnowned<'local>,
     _class: JClass,
     tasks_json: jni::objects::JString<'local>,
@@ -267,8 +265,7 @@ pub extern "C" fn Java_com_tthsd_TTHSDLibrary_getDownloader<'local>(
 
 /// JNI 函数: 启动指定 ID 的下载
 #[cfg(feature = "android")]
-#[unsafe(no_mangle)]
-pub extern "C" fn Java_com_tthsd_TTHSDLibrary_startDownloadById<'local>(
+fn Java_com_tthsd_TTHSDLibrary_startDownloadById_impl<'local>(
     _env: EnvUnowned<'local>,
     _class: JClass,
     id: jint,
@@ -289,8 +286,7 @@ pub extern "C" fn Java_com_tthsd_TTHSDLibrary_startDownloadById<'local>(
 
 /// JNI 函数: 启动指定 ID 的多任务下载
 #[cfg(feature = "android")]
-#[unsafe(no_mangle)]
-pub extern "C" fn Java_com_tthsd_TTHSDLibrary_startMultipleDownloadsById<'local>(
+fn Java_com_tthsd_TTHSDLibrary_startMultipleDownloadsById_impl<'local>(
     _env: EnvUnowned<'local>,
     _class: JClass,
     id: jint,
@@ -311,8 +307,7 @@ pub extern "C" fn Java_com_tthsd_TTHSDLibrary_startMultipleDownloadsById<'local>
 
 /// JNI 函数: 暂停下载
 #[cfg(feature = "android")]
-#[unsafe(no_mangle)]
-pub extern "C" fn Java_com_tthsd_TTHSDLibrary_pauseDownload<'local>(
+fn Java_com_tthsd_TTHSDLibrary_pauseDownload_impl<'local>(
     _env: EnvUnowned<'local>,
     _class: JClass,
     id: jint,
@@ -337,8 +332,7 @@ pub extern "C" fn Java_com_tthsd_TTHSDLibrary_pauseDownload<'local>(
 
 /// JNI 函数: 恢复下载
 #[cfg(feature = "android")]
-#[unsafe(no_mangle)]
-pub extern "C" fn Java_com_tthsd_TTHSDLibrary_resumeDownload<'local>(
+fn Java_com_tthsd_TTHSDLibrary_resumeDownload_impl<'local>(
     _env: EnvUnowned<'local>,
     _class: JClass,
     id: jint,
@@ -364,8 +358,7 @@ pub extern "C" fn Java_com_tthsd_TTHSDLibrary_resumeDownload<'local>(
 
 /// JNI 函数: 停止下载
 #[cfg(feature = "android")]
-#[unsafe(no_mangle)]
-pub extern "C" fn Java_com_tthsd_TTHSDLibrary_stopDownload<'local>(
+fn Java_com_tthsd_TTHSDLibrary_stopDownload_impl<'local>(
     _env: EnvUnowned<'local>,
     _class: JClass,
     id: jint,
@@ -389,4 +382,97 @@ pub extern "C" fn Java_com_tthsd_TTHSDLibrary_stopDownload<'local>(
             0
         }
     }
+}
+
+// ── JNI 导出包装：统一 catch_unwind，保证 panic 不跨越 JNI 边界 ──
+
+#[cfg(feature = "android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_tthsd_TTHSDLibrary_startDownload<'local>(
+    env: EnvUnowned<'local>,
+    _class: JClass,
+    tasks_json: jni::objects::JString<'local>,
+    thread_count: jint,
+    chunk_size_mb: jint,
+    use_callback_url: jboolean,
+    callback_url: jni::objects::JString<'local>,
+    use_socket: jboolean,
+    is_multiple: jboolean,
+) -> jint {
+    super::export::ffi_guard(-1, || {
+        Java_com_tthsd_TTHSDLibrary_startDownload_impl(
+            env, _class, tasks_json, thread_count, chunk_size_mb,
+            use_callback_url, callback_url, use_socket, is_multiple,
+        )
+    })
+}
+
+#[cfg(feature = "android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_tthsd_TTHSDLibrary_getDownloader<'local>(
+    env: EnvUnowned<'local>,
+    _class: JClass,
+    tasks_json: jni::objects::JString<'local>,
+    thread_count: jint,
+    chunk_size_mb: jint,
+    use_callback_url: jboolean,
+    callback_url: jni::objects::JString<'local>,
+    use_socket: jboolean,
+) -> jint {
+    super::export::ffi_guard(-1, || {
+        Java_com_tthsd_TTHSDLibrary_getDownloader_impl(
+            env, _class, tasks_json, thread_count, chunk_size_mb,
+            use_callback_url, callback_url, use_socket,
+        )
+    })
+}
+
+#[cfg(feature = "android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_tthsd_TTHSDLibrary_startDownloadById<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass,
+    id: jint,
+) -> jint {
+    super::export::ffi_guard(-1, || Java_com_tthsd_TTHSDLibrary_startDownloadById_impl(_env, _class, id))
+}
+
+#[cfg(feature = "android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_tthsd_TTHSDLibrary_startMultipleDownloadsById<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass,
+    id: jint,
+) -> jint {
+    super::export::ffi_guard(-1, || Java_com_tthsd_TTHSDLibrary_startMultipleDownloadsById_impl(_env, _class, id))
+}
+
+#[cfg(feature = "android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_tthsd_TTHSDLibrary_pauseDownload<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass,
+    id: jint,
+) -> jint {
+    super::export::ffi_guard(-1, || Java_com_tthsd_TTHSDLibrary_pauseDownload_impl(_env, _class, id))
+}
+
+#[cfg(feature = "android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_tthsd_TTHSDLibrary_resumeDownload<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass,
+    id: jint,
+) -> jint {
+    super::export::ffi_guard(-1, || Java_com_tthsd_TTHSDLibrary_resumeDownload_impl(_env, _class, id))
+}
+
+#[cfg(feature = "android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_tthsd_TTHSDLibrary_stopDownload<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass,
+    id: jint,
+) -> jint {
+    super::export::ffi_guard(-1, || Java_com_tthsd_TTHSDLibrary_stopDownload_impl(_env, _class, id))
 }

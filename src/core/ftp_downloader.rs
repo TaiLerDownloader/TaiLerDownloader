@@ -88,6 +88,9 @@ impl Downloader for FTPDownloader {
         validate_save_path(&save_path)?;
         let monitor = self.monitor.clone();
         let config = self.base.config.as_ref().unwrap().clone();
+        let parsed_url = url::Url::parse(&task.url).map_err(|e| format!("Invalid FTP URL: {}", e))?;
+        let host_policy = config.read().await.host_policy.clone();
+        host_policy.validate_url(&parsed_url).await?;
         let token = config
             .read()
             .await

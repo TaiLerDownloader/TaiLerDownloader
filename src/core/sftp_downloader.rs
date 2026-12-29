@@ -1,6 +1,5 @@
 #![cfg(feature = "sftp")]
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -65,55 +64,118 @@ impl SFTPDownloader {
     }
 }
 
-/// KnownHosts - stores verified host key fingerprints
-struct KnownHosts {
-    keys: tokio::sync::RwLock<HashMap<String, String>>,
-}
-
-impl KnownHosts {
-    fn new() -> Self {
-        KnownHosts { keys: tokio::sync::RwLock::new(HashMap::new()) }
-    }
-
-    async fn add(&self, host: String, fingerprint: String) {
-        self.keys.write().await.insert(host, fingerprint);
-    }
-
-    async fn get(&self, host: &str) -> Option<String> {
-        self.keys.read().await.get(host).cloned()
-    }
-}
-
-static KNOWN_HOSTS: once_cell::sync::Lazy<KnownHosts> = once_cell::sync::Lazy::new(KnownHosts::new);
-
-/// SSH Handler with host key verification
-struct SshHandler {
+/// SSH 主机密钥校验策略：
+/// - 默认严格模式：只接受已存在于 known_hosts 的主机密钥，拒绝未知主机（消除首次 TOFU）。
+/// - 可通过环境变量 `TLD_SSH_KNOWN_HOSTS_LEARN=1` 显式开启首次学习并持久化（文件权限 0600）。
+/// - 可用 `TLD_SSH_KNOWN_HOSTS` 指定自定义 known_hosts 文件路径。
+#[derive(Debug, Clone)]
+struct HostKeyPolicy {
     host: String,
     port: u16,
-    host_id: String,
-    accept_new: std::sync::atomic::AtomicBool,
+    known_hosts_path: Option<std::path::PathBuf>,
+    allow_learn: bool,
+}
+
+impl HostKeyPolicy {
+    fn new(
+        host: String,
+        port: u16,
+        known_hosts_path: Option<std::path::PathBuf>,
+        allow_learn: bool,
+    ) -> Self {
+        HostKeyPolicy { host, port, known_hosts_path, allow_learn }
+    }
+
+    fn default_known_hosts_path() -> Option<std::path::PathBuf> {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .filter(|v| !v.is_empty())
+            .map(|home| std::path::PathBuf::from(home).join(".ssh").join("known_hosts"))
+    }
+
+    fn from_env(host: String, port: u16) -> Self {
+        let path = std::env::var_os("TLD_SSH_KNOWN_HOSTS")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(Self::default_known_hosts_path);
+        let allow_learn = std::env::var("TLD_SSH_KNOWN_HOSTS_LEARN")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false);
+        Self::new(host, port, path, allow_learn)
+    }
+
+    fn prepare_known_hosts_file(path: &std::path::Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create known_hosts directory: {}", e))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        if !path.exists() {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .open(path)
+                .map_err(|e| format!("failed to create known_hosts file: {}", e))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+        Ok(())
+    }
+
+    /// 校验主机公钥；Ok(true)=接受，Ok(false)=拒绝，Err=说明失败原因
+    fn verify(&self, public_key: &russh::keys::PublicKey) -> Result<bool, String> {
+        let path = self
+            .known_hosts_path
+            .as_ref()
+            .ok_or_else(|| "SSH known_hosts path unavailable (HOME not set)".to_string())?;
+        let fp = format!("{:?}", public_key.fingerprint(russh::keys::HashAlg::Sha256));
+        match russh::keys::check_known_hosts_path(&self.host, self.port, public_key, path) {
+            Ok(true) => Ok(true),
+            Ok(false) => {
+                if self.allow_learn {
+                    Self::prepare_known_hosts_file(path)?;
+                    russh::keys::known_hosts::learn_known_hosts_path(&self.host, self.port, public_key, path)
+                        .map_err(|e| format!("failed to learn SSH host key: {:?}", e))?;
+                    match russh::keys::check_known_hosts_path(&self.host, self.port, public_key, path) {
+                        Ok(true) => {
+                            eprintln!("[SECURITY] Learned new SSH host key for {}:{} ({})", self.host, self.port, fp);
+                            Ok(true)
+                        }
+                        _ => Err("failed to verify learned SSH host key".to_string()),
+                    }
+                } else {
+                    Err(format!(
+                        "Unknown SSH host key for {}:{} (fingerprint {}). Add it to {} or set TLD_SSH_KNOWN_HOSTS_LEARN=1 to trust on first use",
+                        self.host,
+                        self.port,
+                        fp,
+                        path.display()
+                    ))
+                }
+            }
+            Err(e) => Err(format!(
+                "SSH host key verification failed for {}:{}: {:?}",
+                self.host, self.port, e
+            )),
+        }
+    }
+}
+
+/// SSH Handler with strict host key verification
+struct SshHandler {
+    policy: HostKeyPolicy,
 }
 
 impl SshHandler {
     fn new(host: String, port: u16) -> Self {
-        let host_id = format!("{}:{}", host, port);
-        SshHandler {
-            host,
-            port,
-            host_id,
-            accept_new: std::sync::atomic::AtomicBool::new(false),
-        }
-    }
-
-    fn allow_new(&self) {
-        self.accept_new.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// 用户标准 known_hosts 文件路径（仅读取，不主动写入）
-    fn user_known_hosts_path() -> Option<std::path::PathBuf> {
-        std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(|home| std::path::PathBuf::from(home).join(".ssh").join("known_hosts"))
+        SshHandler { policy: HostKeyPolicy::from_env(host, port) }
     }
 }
 
@@ -125,46 +187,17 @@ impl russh::client::Handler for SshHandler {
         &mut self,
         server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
-        let host = self.host.clone();
-        let port = self.port;
-        let host_id = self.host_id.clone();
-        let accept = self.accept_new.load(std::sync::atomic::Ordering::SeqCst);
+        let policy = self.policy.clone();
 
         async move {
             let public_key = server_public_key.public_key();
-            let algo = format!("{:?}", public_key.algorithm());
-            let fp = format!("{:?}", public_key.fingerprint(russh::keys::HashAlg::Sha256));
-
-            // 优先校验用户标准 known_hosts；命中但不匹配时直接拒绝连接
-            if let Some(kh_path) = SshHandler::user_known_hosts_path() {
-                if kh_path.is_file() {
-                    match russh::keys::check_known_hosts_path(&host, port, &public_key, &kh_path) {
-                        Ok(true) => {
-                            KNOWN_HOSTS.add(host_id.clone(), fp.clone()).await;
-                            return Ok(true);
-                        }
-                        Ok(false) => {}
-                        Err(e) => {
-                            eprintln!("[SECURITY] SSH host key verification failed for {}:{}: {:?}", host, port, e);
-                            return Ok(false);
-                        }
-                    }
+            match policy.verify(&public_key) {
+                Ok(accepted) => Ok(accepted),
+                Err(e) => {
+                    eprintln!("[SECURITY] {}", e);
+                    Ok(false)
                 }
             }
-
-            if let Some(saved) = KNOWN_HOSTS.get(&host_id).await {
-                let accepted = saved == fp;
-                if !accepted {
-                    eprintln!("[SECURITY] Host key changed for {}", host_id);
-                }
-                return Ok(accepted);
-            }
-
-            eprintln!("[SECURITY] New SSH host key: {} ({})", host_id, algo);
-            eprintln!("  Fingerprint: {}", fp);
-
-            KNOWN_HOSTS.add(host_id, fp).await;
-            Ok(accept)
         }
     }
 }
@@ -177,6 +210,9 @@ impl Downloader for SFTPDownloader {
         validate_save_path(&save_path)?;
         let monitor = self.monitor.clone();
         let config_ref = self.base.config.as_ref().unwrap().clone();
+        let parsed_url = url::Url::parse(&task.url).map_err(|e| format!("Invalid SFTP URL: {}", e))?;
+        let host_policy = config_ref.read().await.host_policy.clone();
+        host_policy.validate_url(&parsed_url).await?;
         let token = config_ref
             .read()
             .await
@@ -194,7 +230,6 @@ impl Downloader for SFTPDownloader {
         let config = Arc::new(ssh_config);
 
         let handler = SshHandler::new(host.clone(), port);
-        handler.allow_new();
         let mut session = tokio::select! {
             _ = token.cancelled() => return Err("cancelled".into()),
             res = tokio::time::timeout(
@@ -325,5 +360,58 @@ mod tests {
         assert!(SFTPDownloader::parse_sftp_url("ftp://example.com/a.bin").is_err());
         assert!(SFTPDownloader::parse_sftp_url("sftp://example.com/").is_err());
         assert!(SFTPDownloader::parse_sftp_url("sftp:///a.bin").is_err());
+    }
+
+    const TEST_KEY_1: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJdD7y3aLq454yWBdwLWbieU1ebz9/cu7/QEXn9OIeZJ";
+    const TEST_KEY_2: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA6rWI3G2sz07DnfFlrouTcysQlj2P+jpNSOEWD9OJ3X";
+
+    fn test_temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("tld_sftp_{}_{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_host_key_policy_rejects_unknown_by_default() {
+        let dir = test_temp_dir("unknown");
+        let kh = dir.join("known_hosts");
+        let key = russh::keys::PublicKey::from_openssh(TEST_KEY_1).unwrap();
+        let policy = HostKeyPolicy::new("example.com".to_string(), 2222, Some(kh.clone()), false);
+        assert!(policy.verify(&key).is_err(), "首次未知主机密钥默认必须拒绝");
+        assert!(!kh.exists(), "严格模式不应写入 known_hosts");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_host_key_policy_accepts_matching_and_rejects_changed() {
+        let dir = test_temp_dir("match");
+        let kh = dir.join("known_hosts");
+        let key1 = russh::keys::PublicKey::from_openssh(TEST_KEY_1).unwrap();
+        let key2 = russh::keys::PublicKey::from_openssh(TEST_KEY_2).unwrap();
+        let policy = HostKeyPolicy::new("example.com".to_string(), 2222, Some(kh.clone()), true);
+        assert!(policy.verify(&key1).unwrap(), "显式 learn 模式应接受并写入新密钥");
+        assert!(kh.exists());
+
+        let strict = HostKeyPolicy::new("example.com".to_string(), 2222, Some(kh.clone()), false);
+        assert!(strict.verify(&key1).unwrap(), "已记录密钥应通过校验");
+        assert!(strict.verify(&key2).is_err(), "主机密钥变化必须拒绝");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_host_key_policy_learn_sets_restrictive_permissions() {
+        let dir = test_temp_dir("perm");
+        let kh = dir.join("sub").join("known_hosts");
+        let key = russh::keys::PublicKey::from_openssh(TEST_KEY_1).unwrap();
+        let policy = HostKeyPolicy::new("example.com".to_string(), 22, Some(kh.clone()), true);
+        assert!(policy.verify(&key).unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&kh).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "known_hosts 文件权限应为 0600");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

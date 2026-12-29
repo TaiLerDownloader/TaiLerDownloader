@@ -95,7 +95,18 @@ async fn probe_h3_support(url: &str, config: &Arc<RwLock<DownloadConfig>>, probe
         Err(_) => return false,
     };
 
-    match tokio::time::timeout(Duration::from_millis(800), client.head(url).headers(headers).send()).await {
+    let probe_token = tokio_util::sync::CancellationToken::new();
+    match tokio::time::timeout(
+        Duration::from_millis(800),
+        super::http_downloader::send_request_with_redirects(
+            &client,
+            http::Method::HEAD,
+            url,
+            headers,
+            &probe_token,
+            config,
+        ),
+    ).await {
         Ok(Ok(resp)) => {
             // Check Alt-Svc header: h3="..." or h3-29="..."
             resp.headers()

@@ -5,7 +5,7 @@ use tokio::fs::OpenOptions;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{mpsc, RwLock};
 use futures::StreamExt;
-use reqwest::{Client, header::{HeaderMap, HeaderValue, CONTENT_LENGTH, CONTENT_RANGE, RANGE, USER_AGENT, ACCEPT, ACCEPT_LANGUAGE, ACCEPT_ENCODING, CACHE_CONTROL}};
+use reqwest::{Client, header::{HeaderMap, HeaderValue, CONTENT_LENGTH, CONTENT_RANGE, RANGE, USER_AGENT, ACCEPT, ACCEPT_LANGUAGE, ACCEPT_ENCODING, CACHE_CONTROL, LOCATION}};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use super::downloader_interface::{Downloader, BaseDownloader};
@@ -68,18 +68,91 @@ pub(crate) fn validate_http_url(raw: &str) -> Result<url::Url, String> {
     Ok(parsed)
 }
 
-/// 在取消令牌与超时约束下发送请求，避免服务端挂起连接时任务无限阻塞。
-pub(crate) async fn send_request_with_timeout(
-    request: reqwest::RequestBuilder,
+/// 每次请求最多跟随的重定向次数
+const MAX_REDIRECTS: usize = 10;
+
+/// 校验目标 URL 是否满足当前下载器的主机访问策略（SSRF 白名单/私有地址封禁）。
+pub(crate) async fn validate_url_policy(
+    config: &Arc<RwLock<DownloadConfig>>,
+    url: &url::Url,
+) -> Result<(), String> {
+    let policy = config.read().await.host_policy.clone();
+    policy.validate_url(url).await
+}
+
+fn same_origin(a: &url::Url, b: &url::Url) -> bool {
+    a.scheme().eq_ignore_ascii_case(b.scheme())
+        && a.host_str().map(|h| h.to_ascii_lowercase()) == b.host_str().map(|h| h.to_ascii_lowercase())
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn is_safe_redirect_header(name: &reqwest::header::HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "user-agent" | "accept" | "accept-language" | "accept-encoding" | "cache-control" | "range"
+    )
+}
+
+/// 发送请求：在取消令牌/超时约束下发送，并手动跟随重定向。
+/// 跨域重定向时剥离自定义与鉴权类 header（仅保留安全默认头与 Range），
+/// 拒绝 https -> http 降级与非法 scheme，并在每一跳重新校验主机策略。
+pub(crate) async fn send_request_with_redirects(
+    client: &Client,
+    method: http::Method,
+    url: &str,
+    mut headers: HeaderMap,
     token: &CancellationToken,
+    config: &Arc<RwLock<DownloadConfig>>,
 ) -> Result<reqwest::Response, Box<dyn std::error::Error + Send + Sync>> {
-    tokio::select! {
-        _ = token.cancelled() => Err("cancelled".into()),
-        res = tokio::time::timeout(RESPONSE_TIMEOUT, request.send()) => match res {
-            Ok(Ok(resp)) => Ok(resp),
-            Ok(Err(e)) => Err(e.into()),
-            Err(_) => Err("request timed out".into()),
+    let mut current_url = validate_http_url(url)?;
+    validate_url_policy(config, &current_url).await?;
+    let mut method = method;
+    let mut redirects = 0usize;
+
+    loop {
+        let request = client
+            .request(method.clone(), current_url.as_str())
+            .headers(headers.clone());
+        let response = tokio::select! {
+            _ = token.cancelled() => return Err("cancelled".into()),
+            res = tokio::time::timeout(RESPONSE_TIMEOUT, request.send()) => match res {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(e)) => return Err(e.into()),
+                Err(_) => return Err("request timed out".into()),
+            }
+        };
+
+        let status = response.status();
+        if !matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+            return Ok(response);
         }
+        if redirects >= MAX_REDIRECTS {
+            return Err(format!("Too many redirects (limit {})", MAX_REDIRECTS).into());
+        }
+        let location = match response.headers().get(LOCATION).and_then(|v| v.to_str().ok()) {
+            Some(l) => l.to_string(),
+            None => return Ok(response),
+        };
+        let next_url = current_url
+            .join(&location)
+            .map_err(|e| format!("Invalid redirect location: {}", e))?;
+        if !matches!(next_url.scheme(), "http" | "https")
+            || next_url.host_str().map(|h| h.is_empty()).unwrap_or(true)
+        {
+            return Err(format!("Refusing redirect to unsupported URL scheme: {}", next_url.scheme()).into());
+        }
+        if current_url.scheme() == "https" && next_url.scheme() == "http" {
+            return Err("Refusing insecure redirect from https to http".into());
+        }
+        if !same_origin(&current_url, &next_url) {
+            headers.retain(|name, _| is_safe_redirect_header(name));
+        }
+        if status.as_u16() == 303 && method != http::Method::HEAD {
+            method = http::Method::GET;
+        }
+        validate_url_policy(config, &next_url).await?;
+        current_url = next_url;
+        redirects += 1;
     }
 }
 
@@ -102,6 +175,7 @@ pub(crate) async fn get_client(proxy_url: Option<&str>) -> Result<Client, Box<dy
         .pool_max_idle_per_host(32)
         .tcp_keepalive(Duration::from_secs(30))
         .tcp_nodelay(true)
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy();
 
     if !key.is_empty() {
@@ -396,7 +470,8 @@ impl HTTPDownloader {
         let headers = build_request_headers(config, task, None).await?;
 
         let mut head_status: Option<reqwest::StatusCode> = None;
-        match send_request_with_timeout(client.head(&task.url).headers(headers.clone()), token).await {
+        let config_arc = config.clone();
+        match send_request_with_redirects(&client, http::Method::HEAD, &task.url, headers.clone(), token, &config_arc).await {
             Ok(response) => {
                 if response.status().is_success() {
                     if let Some(len) = response
@@ -405,7 +480,7 @@ impl HTTPDownloader {
                         .and_then(|v| v.to_str().ok())
                         .and_then(|s| s.parse::<i64>().ok())
                     {
-                        if len > 0 {
+                        if len >= 0 {
                             validate_file_size(len).map_err(|e| format!("Invalid remote file size: {}", e))?;
                             return Ok(len);
                         }
@@ -429,9 +504,13 @@ impl HTTPDownloader {
         // HEAD 失败或缺少 Content-Length 时回退到 Range GET
         let mut range_headers = headers;
         range_headers.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
-        let response = send_request_with_timeout(
-            client.get(&task.url).headers(range_headers),
+        let response = send_request_with_redirects(
+            &client,
+            http::Method::GET,
+            &task.url,
+            range_headers,
             token,
+            &config_arc,
         )
             .await
             .map_err(|e| format!("HEAD failed: {}, GET fallback failed: {}", head_status.map(|s| s.to_string()).unwrap_or_else(|| "no content-length".to_string()), e))?;
@@ -458,7 +537,7 @@ impl HTTPDownloader {
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<i64>().ok())
             {
-                if len > 0 {
+                if len >= 0 {
                     validate_file_size(len).map_err(|e| format!("Invalid remote file size: {}", e))?;
                     return Ok(len);
                 }
@@ -480,9 +559,14 @@ impl HTTPDownloader {
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         let mut probe_headers = headers.clone();
         probe_headers.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
-        let response = send_request_with_timeout(
-            client.get(&task.url).headers(probe_headers),
+        let config = self.base.config.as_ref().unwrap().clone();
+        let response = send_request_with_redirects(
+            client,
+            http::Method::GET,
+            &task.url,
+            probe_headers,
             token,
+            &config,
         )
         .await?;
         let status = response.status();
@@ -499,10 +583,11 @@ impl HTTPDownloader {
     }
 
     fn create_chunks_for_gaps(file_size: i64, chunk_size: i64, thread_count: usize, done: &[(i64, i64)]) -> Vec<DownloadChunk> {
-        let min_chunks = thread_count.max(1) * 2;
+        let min_chunks = thread_count.max(1).saturating_mul(2);
+        let min_chunks_i64 = i64::try_from(min_chunks).unwrap_or(i64::MAX);
         let mut chunk_size = chunk_size.max(1);
-        if file_size / min_chunks as i64 > chunk_size {
-            chunk_size = file_size / min_chunks as i64;
+        if file_size / min_chunks_i64 > chunk_size {
+            chunk_size = file_size / min_chunks_i64;
             if chunk_size < 1024 * 1024 {
                 chunk_size = 1024 * 1024;
             }
@@ -532,15 +617,18 @@ impl HTTPDownloader {
         }
 
         let mut chunks = Vec::new();
-        for (gap_start, gap_end) in gaps {
+        'outer: for (gap_start, gap_end) in gaps {
             let mut offset = gap_start;
             while offset <= gap_end {
-                let end = std::cmp::min(offset + chunk_size - 1, gap_end);
+                let end = std::cmp::min(offset.saturating_add(chunk_size - 1), gap_end);
                 chunks.push(DownloadChunk {
                     start_offset: offset,
                     end_offset: end,
                     done: false,
                 });
+                if chunks.len() > MAX_CHUNKS {
+                    break 'outer;
+                }
                 offset = end + 1;
             }
         }
@@ -566,9 +654,13 @@ impl HTTPDownloader {
         let client = get_client(proxy.as_deref()).await?;
         let headers = build_request_headers(&config, task, Some((start, current_end))).await?;
 
-        let response = send_request_with_timeout(
-            client.get(&task.url).headers(headers),
+        let response = send_request_with_redirects(
+            &client,
+            http::Method::GET,
+            &task.url,
+            headers,
             &token,
+            &config,
         )
         .await?;
 
@@ -732,9 +824,13 @@ impl HTTPDownloader {
         let mut request_headers = headers;
         request_headers.remove(RANGE);
 
-        let response = send_request_with_timeout(
-            client.get(&task.url).headers(request_headers),
+        let response = send_request_with_redirects(
+            &client,
+            http::Method::GET,
+            &task.url,
+            request_headers,
             &token,
+            &config,
         )
         .await?;
 
@@ -905,7 +1001,9 @@ impl Downloader for HTTPDownloader {
     async fn download(&mut self, task: &DownloadTask) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let config = self.base.config.as_ref().unwrap().clone();
         validate_save_path(&task.save_path)?;
-        validate_http_url(&task.url)?;
+        let parsed_url = validate_http_url(&task.url)?;
+        let policy = config.read().await.host_policy.clone();
+        policy.validate_url(&parsed_url).await?;
         let token = config
             .read()
             .await
@@ -953,7 +1051,7 @@ impl Downloader for HTTPDownloader {
             let _ = OpenOptions::new().write(true).open(&task.save_path).await?;
         }
 
-        let chunk_size = (chunk_size_mb.saturating_mul(1024 * 1024)) as i64;
+        let chunk_size = i64::try_from(chunk_size_mb.saturating_mul(1024 * 1024)).unwrap_or(i64::MAX);
         let chunks = Self::create_chunks_for_gaps(file_size, chunk_size, thread_count, &existing_ranges);
         if chunks.len() > MAX_CHUNKS {
             return Err(format!("Too many chunks ({}), refusing to allocate", chunks.len()).into());
@@ -1149,6 +1247,17 @@ mod tests {
     }
 
     #[test]
+    fn test_create_chunks_for_large_file_over_4gb() {
+        let file_size = 5 * 1024 * 1024 * 1024i64;
+        let chunks = HTTPDownloader::create_chunks_for_gaps(file_size, 10 * 1024 * 1024, 4, &[]);
+        assert!(!chunks.is_empty());
+        let covered: i64 = chunks.iter().map(|c| c.end_offset - c.start_offset + 1).sum();
+        assert_eq!(covered, file_size, "大文件分块应完整覆盖且无溢出");
+        assert_eq!(chunks[0].start_offset, 0);
+        assert_eq!(chunks.last().unwrap().end_offset, file_size - 1);
+    }
+
+    #[test]
     fn test_merge_ranges() {
         let merged = merge_ranges(vec![(0, 9), (10, 19), (30, 39), (35, 45)]);
         assert_eq!(merged, vec![(0, 19), (30, 45)]);
@@ -1175,6 +1284,24 @@ mod tests {
         assert!(validate_http_url("javascript:alert(1)").is_err());
         assert!(validate_http_url("").is_err());
         assert!(validate_http_url("http://").is_err());
+    }
+
+    #[test]
+    fn test_redirect_origin_and_safe_headers() {
+        let a = url::Url::parse("https://example.com/a").unwrap();
+        let b = url::Url::parse("https://example.com/b").unwrap();
+        let c = url::Url::parse("https://cdn.example.com/b").unwrap();
+        let d = url::Url::parse("https://example.com:8443/b").unwrap();
+        assert!(same_origin(&a, &b));
+        assert!(!same_origin(&a, &c));
+        assert!(!same_origin(&a, &d));
+
+        assert!(is_safe_redirect_header(&USER_AGENT));
+        assert!(is_safe_redirect_header(&ACCEPT));
+        assert!(is_safe_redirect_header(&RANGE));
+        assert!(!is_safe_redirect_header(&reqwest::header::AUTHORIZATION));
+        assert!(!is_safe_redirect_header(&reqwest::header::COOKIE));
+        assert!("x-token".parse::<reqwest::header::HeaderName>().map(|n| !is_safe_redirect_header(&n)).unwrap());
     }
 
     #[tokio::test]

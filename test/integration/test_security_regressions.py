@@ -7,7 +7,9 @@ ED2K 危险 hash 拒绝、Range 自定义 header 覆盖修复。
 
 from __future__ import annotations
 
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -253,4 +255,198 @@ class TestHeaderHardening:
             lambda: save_path.exists() and md5_file(save_path) == expected,
             15,
         ), "自定义 Range header 不应覆盖分片 Range 导致文件损坏"
+        dl.stop_download(dl_id)
+
+
+@pytest.mark.integration
+class TestRedirectHardening:
+    def test_same_origin_redirect_keeps_custom_headers(self, tld_instance, base_url, tmp_download_dir, manifest, test_server):
+        log_start = len(test_server.request_log)
+        save_path = tmp_download_dir / "redirect_same.bin"
+        dl = tld_instance._dl
+        dl_id = dl.get_downloader(
+            urls=[f"{base_url}/redirect-same"],
+            save_paths=[str(save_path)],
+            thread_count=2,
+            headers={"X-Token": "secret"},
+        )
+        assert dl_id > 0
+        assert dl.start_download_by_id(dl_id)
+        expected = str(manifest["tiny_1kb.bin"]["md5"])
+        assert _wait_for(lambda: save_path.exists() and md5_file(save_path) == expected, 10)
+        target_requests = [
+            r for r in test_server.request_log[log_start:]
+            if r["path"] == "/auth/tiny_1kb.bin"
+        ]
+        assert target_requests, "同源重定向应跟随到 /auth/tiny_1kb.bin"
+        for r in target_requests:
+            assert r["headers"].get("x-token") == "secret", "同源重定向应保留自定义 header"
+        dl.stop_download(dl_id)
+
+    def test_cross_origin_redirect_strips_custom_headers(self, tld_instance, base_url, tmp_download_dir):
+        received: list[dict] = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def _record(self):
+                received.append({
+                    "method": self.command,
+                    "headers": {k.lower(): v for k, v in self.headers.items()},
+                })
+
+            def do_HEAD(self):
+                self._record()
+                self.send_response(200)
+                self.send_header("Content-Length", "1024")
+                self.end_headers()
+
+            def do_GET(self):
+                self._record()
+                self.send_response(200)
+                self.send_header("Content-Length", "1024")
+                self.end_headers()
+                try:
+                    self.wfile.write(b"A" * 1024)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        secondary = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        secondary_port = secondary.server_address[1]
+        thread = threading.Thread(target=secondary.serve_forever, daemon=True)
+        thread.start()
+        try:
+            save_path = tmp_download_dir / "redirect_cross.bin"
+            dl = tld_instance._dl
+            dl_id = dl.get_downloader(
+                urls=[f"{base_url}/redirect-cross?port={secondary_port}"],
+                save_paths=[str(save_path)],
+                thread_count=2,
+                headers={"X-Token": "secret", "X-Custom": "sensitive"},
+            )
+            assert dl_id > 0
+            assert dl.start_download_by_id(dl_id)
+            assert _wait_for(lambda: save_path.exists() and save_path.stat().st_size == 1024, 10), (
+                "跨域重定向目标应能正常下载"
+            )
+            assert received, "跨域目标应收到请求"
+            for req in received:
+                assert "x-token" not in req["headers"], f"跨域重定向泄露 X-Token: {req}"
+                assert "x-custom" not in req["headers"], f"跨域重定向泄露自定义 header: {req}"
+                assert "user-agent" in req["headers"], "安全默认头应保留"
+            dl.stop_download(dl_id)
+        finally:
+            secondary.shutdown()
+            secondary.server_close()
+            thread.join(timeout=2)
+
+    def test_redirect_to_file_scheme_rejected(self, tld_instance, base_url, tmp_download_dir):
+        errors, callback = _collect_errors()
+        save_path = tmp_download_dir / "redirect_file.bin"
+        dl = tld_instance._dl
+        dl_id = dl.get_downloader(
+            urls=[f"{base_url}/redirect-file"],
+            save_paths=[str(save_path)],
+            thread_count=2,
+            callback=callback,
+        )
+        assert dl_id > 0
+        dl.set_retry_config(dl_id, max_retries=0)
+        assert dl.start_download_by_id(dl_id)
+        assert _wait_for(lambda: bool(errors), 10)
+        assert any("scheme" in e.lower() or "redirect" in e.lower() for e in errors), errors
+        assert not save_path.exists()
+        dl.stop_download(dl_id)
+
+
+@pytest.mark.integration
+class TestHostPolicyHardening:
+    def test_allowlist_allows_and_blocks(self, tld_instance, base_url, tmp_download_dir, manifest):
+        dl = tld_instance._dl
+        save_path = tmp_download_dir / "allowlist_ok.bin"
+        dl_id = dl.get_downloader(
+            urls=[f"{base_url}/tiny_1kb.bin"],
+            save_paths=[str(save_path)],
+            thread_count=2,
+        )
+        assert dl_id > 0
+        assert not dl.set_host_allowlist(dl_id, ["http://bad/host"]), "非法白名单应被拒绝"
+        assert dl.set_host_allowlist(dl_id, ["127.0.0.1", "*.example.com"])
+        assert dl.start_download_by_id(dl_id)
+        expected = str(manifest["tiny_1kb.bin"]["md5"])
+        assert _wait_for(lambda: save_path.exists() and md5_file(save_path) == expected, 10)
+        dl.stop_download(dl_id)
+
+        blocked_path = tmp_download_dir / "allowlist_blocked.bin"
+        errors, callback = _collect_errors()
+        dl_id2 = dl.get_downloader(
+            urls=[f"{base_url}/tiny_1kb.bin"],
+            save_paths=[str(blocked_path)],
+            thread_count=2,
+            callback=callback,
+        )
+        assert dl_id2 > 0
+        assert dl.set_host_allowlist(dl_id2, ["example.com"])
+        dl.set_retry_config(dl_id2, max_retries=0)
+        assert dl.start_download_by_id(dl_id2)
+        assert _wait_for(lambda: bool(errors), 10), "不在白名单的主机应被拒绝"
+        assert any("allowlist" in e.lower() for e in errors), errors
+        assert not blocked_path.exists()
+        dl.stop_download(dl_id2)
+
+    def test_block_private_hosts_rejects_loopback(self, tld_instance, base_url, tmp_download_dir, manifest):
+        dl = tld_instance._dl
+        save_path = tmp_download_dir / "block_private.bin"
+        errors, callback = _collect_errors()
+        dl_id = dl.get_downloader(
+            urls=[f"{base_url}/tiny_1kb.bin"],
+            save_paths=[str(save_path)],
+            thread_count=2,
+            callback=callback,
+        )
+        assert dl_id > 0
+        assert dl.set_block_private_hosts(dl_id, True)
+        dl.set_retry_config(dl_id, max_retries=0)
+        assert dl.start_download_by_id(dl_id)
+        assert _wait_for(lambda: bool(errors), 10), "禁止私网时应拒绝 127.0.0.1"
+        assert any("private" in e.lower() or "local" in e.lower() for e in errors), errors
+        assert not save_path.exists()
+        dl.stop_download(dl_id)
+
+        # 关闭封禁后可正常下载
+        save_path2 = tmp_download_dir / "block_private_off.bin"
+        dl_id2 = dl.get_downloader(
+            urls=[f"{base_url}/tiny_1kb.bin"],
+            save_paths=[str(save_path2)],
+            thread_count=2,
+        )
+        assert dl_id2 > 0
+        assert dl.set_block_private_hosts(dl_id2, False)
+        assert dl.set_host_allowlist(dl_id2, None)
+        assert dl.start_download_by_id(dl_id2)
+        expected = str(manifest["tiny_1kb.bin"]["md5"])
+        assert _wait_for(lambda: save_path2.exists() and md5_file(save_path2) == expected, 10)
+        dl.stop_download(dl_id2)
+
+
+@pytest.mark.integration
+class TestEmptyFileDownload:
+    def test_zero_byte_file_succeeds(self, tld_instance, base_url, tmp_download_dir):
+        errors, callback = _collect_errors()
+        save_path = tmp_download_dir / "empty.bin"
+        dl = tld_instance._dl
+        dl_id = dl.get_downloader(
+            urls=[f"{base_url}/empty"],
+            save_paths=[str(save_path)],
+            thread_count=2,
+            callback=callback,
+        )
+        assert dl_id > 0
+        dl.set_retry_config(dl_id, max_retries=0)
+        assert dl.start_download_by_id(dl_id)
+        assert _wait_for(lambda: save_path.exists(), 10), "空文件应创建目标文件"
+        time.sleep(0.5)
+        assert save_path.stat().st_size == 0
+        assert not errors, f"空文件下载不应报错: {errors}"
         dl.stop_download(dl_id)

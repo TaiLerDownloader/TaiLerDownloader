@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::RwLock;
 use super::downloader::{DownloadConfig, Event, EventType, ProgressCallback};
@@ -29,19 +29,35 @@ struct DispatchItem {
     stopped: Arc<AtomicBool>,
 }
 
-/// 事件队列上限，防止回调阻塞时事件无限堆积占用内存
-const MAX_PENDING_EVENTS: usize = 65536;
+/// 非关键事件（update/msg）允许积压的上限；超过后合并/丢弃，避免慢回调占满内存
+const MAX_PENDING_NON_CRITICAL_EVENTS: usize = 4096;
 /// 远程回调单次发送等待上限，避免慢连接永久阻塞分发线程
 const REMOTE_SEND_TIMEOUT: Duration = Duration::from_secs(15);
 
-static DISPATCHER: once_cell::sync::Lazy<std::sync::mpsc::SyncSender<DispatchItem>> =
+/// 队列中尚未处理的事件数
+static PENDING_EVENTS: AtomicUsize = AtomicUsize::new(0);
+
+fn is_critical_event(event_type: &EventType) -> bool {
+    matches!(
+        event_type,
+        EventType::Start | EventType::StartOne | EventType::End | EventType::EndOne | EventType::Err
+    )
+}
+
+/// 关键生命周期事件永不丢弃；update/msg 在队列积压时丢弃以保持内存有界
+fn should_enqueue_event(event_type: &EventType, pending: usize, limit: usize) -> bool {
+    is_critical_event(event_type) || pending < limit
+}
+
+static DISPATCHER: once_cell::sync::Lazy<std::sync::mpsc::Sender<DispatchItem>> =
     once_cell::sync::Lazy::new(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<DispatchItem>(MAX_PENDING_EVENTS);
+        let (tx, rx) = std::sync::mpsc::channel::<DispatchItem>();
         std::thread::Builder::new()
             .name("tld-callback-dispatch".to_string())
             .spawn(move || {
                 for item in rx {
                     dispatch_item(item);
+                    PENDING_EVENTS.fetch_sub(1, Ordering::Relaxed);
                 }
             })
             .expect("failed to spawn callback dispatcher thread");
@@ -153,20 +169,37 @@ pub async fn send_message(
         stopped,
     };
 
-    match DISPATCHER.try_send(item) {
-        Ok(()) => {}
-        Err(std::sync::mpsc::TrySendError::Full(item)) => {
-            // 队列满时丢弃高频进度/提示事件；关键事件记录告警
-            if !matches!(item.event.event_type, EventType::Update | EventType::Msg) {
-                let _lock = STDERR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                eprintln!("警告: 事件队列已满，丢弃事件 {:?}", item.event.event_type);
-            }
-        }
-        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-            let _lock = STDERR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            eprintln!("警告: 事件分发线程已退出，丢弃事件");
-        }
+    let pending = PENDING_EVENTS.load(Ordering::Relaxed);
+    if !should_enqueue_event(&item.event.event_type, pending, MAX_PENDING_NON_CRITICAL_EVENTS) {
+        // 高频进度/提示事件在积压时合并丢弃，关键事件不受影响
+        return Ok(());
+    }
+    PENDING_EVENTS.fetch_add(1, Ordering::Relaxed);
+    if DISPATCHER.send(item).is_err() {
+        PENDING_EVENTS.fetch_sub(1, Ordering::Relaxed);
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_critical_events_never_dropped() {
+        for et in [EventType::Start, EventType::StartOne, EventType::End, EventType::EndOne, EventType::Err] {
+            assert!(is_critical_event(&et));
+            assert!(should_enqueue_event(&et, usize::MAX, 1));
+        }
+    }
+
+    #[test]
+    fn test_progress_events_dropped_when_backlog() {
+        assert!(!is_critical_event(&EventType::Update));
+        assert!(!is_critical_event(&EventType::Msg));
+        assert!(should_enqueue_event(&EventType::Update, 0, 4));
+        assert!(!should_enqueue_event(&EventType::Update, 4, 4));
+        assert!(!should_enqueue_event(&EventType::Msg, 5, 4));
+    }
 }

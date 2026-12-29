@@ -138,10 +138,16 @@ impl Downloader for ED2KDownloader {
         // Try gateway request, return friendly error on failure
         let response = tokio::select! {
             _ = token.cancelled() => return Err("cancelled".into()),
-            res = tokio::time::timeout(ED2K_RESPONSE_TIMEOUT, client.get(&gateway_url).send()) => match res {
-                Ok(Ok(resp)) => resp,
-                Ok(Err(e)) => return Err(format!("ED2K gateway request failed ({}): {}", gateway_url, e).into()),
-                Err(_) => return Err(format!("ED2K gateway request timed out ({})", gateway_url).into()),
+            res = super::http_downloader::send_request_with_redirects(
+                &client,
+                http::Method::GET,
+                &gateway_url,
+                reqwest::header::HeaderMap::new(),
+                &token,
+                &config,
+            ) => match res {
+                Ok(resp) => resp,
+                Err(e) => return Err(format!("ED2K gateway request failed ({}): {}", gateway_url, e).into()),
             },
         };
 

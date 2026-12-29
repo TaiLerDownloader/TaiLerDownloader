@@ -1,7 +1,6 @@
 #![cfg(feature = "metalink")]
 
 use std::sync::Arc;
-use std::str::FromStr;
 use tokio::sync::RwLock;
 use sha2::Digest;
 use futures::StreamExt;
@@ -14,6 +13,221 @@ use super::file_utils::{create_download_file, validate_file_size, validate_save_
 /// Metalink 描述文件最大允许体积，防止恶意超大响应占满内存
 const MAX_METALINK_XML_BYTES: usize = 4 * 1024 * 1024;
 const METALINK_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+
+/// 本地最小 Metalink 4.0 解析结果（仅保留下载实际使用的字段）
+#[derive(Debug, Clone)]
+struct ParsedHash {
+    r#type: Option<String>,
+    value: String,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedUrl {
+    priority: Option<u32>,
+    value: String,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedFile {
+    name: String,
+    size: Option<u64>,
+    hashes: Vec<ParsedHash>,
+    urls: Vec<ParsedUrl>,
+}
+
+enum FieldKind {
+    Size,
+    Hash(Option<String>),
+    Url(Option<u32>),
+}
+
+fn xml_attr_value(
+    element: &quick_xml::events::BytesStart<'_>,
+    name: &[u8],
+) -> Result<Option<String>, String> {
+    for attr in element.attributes() {
+        let attr = attr.map_err(|e| format!("Failed to parse Metalink attribute: {}", e))?;
+        if attr.key.local_name().as_ref() == name {
+            let value = attr
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .map_err(|e| format!("Failed to parse Metalink attribute: {}", e))?;
+            return Ok(Some(value.into_owned()));
+        }
+    }
+    Ok(None)
+}
+
+fn parse_metalink_xml(xml: &str) -> Result<Vec<ParsedFile>, String> {
+    use quick_xml::events::Event;
+    use quick_xml::Reader;
+
+    let mut reader = Reader::from_str(xml);
+    let mut files: Vec<ParsedFile> = Vec::new();
+    let mut saw_root = false;
+    let mut saw_file = false;
+    let mut open_elements: usize = 0;
+    let mut in_first_file = false;
+    let mut nested_depth: usize = 0;
+    let mut current_file: Option<ParsedFile> = None;
+    let mut field: Option<(FieldKind, String)> = None;
+
+    loop {
+        let event = reader
+            .read_event()
+            .map_err(|e| format!("Failed to parse Metalink: {}", e))?;
+        match event {
+            Event::Start(element) => {
+                open_elements = open_elements.saturating_add(1);
+                let local = element.local_name();
+                let name = local.as_ref();
+                if !saw_root {
+                    if name != b"metalink" {
+                        return Err("Failed to parse Metalink: root element is not metalink".to_string());
+                    }
+                    saw_root = true;
+                    continue;
+                }
+                if in_first_file {
+                    if nested_depth == 0 && field.is_none() {
+                        match name {
+                            b"size" => field = Some((FieldKind::Size, String::new())),
+                            b"hash" => {
+                                let hash_type = xml_attr_value(&element, b"type")?;
+                                field = Some((FieldKind::Hash(hash_type), String::new()));
+                            }
+                            b"url" => {
+                                let priority = xml_attr_value(&element, b"priority")?
+                                    .and_then(|v| v.trim().parse::<u32>().ok());
+                                field = Some((FieldKind::Url(priority), String::new()));
+                            }
+                            _ => nested_depth += 1,
+                        }
+                    } else {
+                        nested_depth += 1;
+                    }
+                } else if !saw_file && current_file.is_none() && name == b"file" {
+                    saw_file = true;
+                    let file_name = xml_attr_value(&element, b"name")?.unwrap_or_default();
+                    current_file = Some(ParsedFile {
+                        name: file_name,
+                        size: None,
+                        hashes: Vec::new(),
+                        urls: Vec::new(),
+                    });
+                    in_first_file = true;
+                    nested_depth = 0;
+                }
+            }
+            Event::Empty(element) => {
+                if !saw_root {
+                    if element.local_name().as_ref() != b"metalink" {
+                        return Err("Failed to parse Metalink: root element is not metalink".to_string());
+                    }
+                    saw_root = true;
+                    continue;
+                }
+                if !saw_file && !in_first_file && current_file.is_none() && element.local_name().as_ref() == b"file" {
+                    saw_file = true;
+                    let file_name = xml_attr_value(&element, b"name")?.unwrap_or_default();
+                    files.push(ParsedFile {
+                        name: file_name,
+                        size: None,
+                        hashes: Vec::new(),
+                        urls: Vec::new(),
+                    });
+                }
+            }
+            Event::End(element) => {
+                open_elements = open_elements.saturating_sub(1);
+                if !in_first_file {
+                    continue;
+                }
+                if nested_depth == 0 && field.is_some() {
+                    if let Some((kind, text)) = field.take() {
+                        if let Some(file) = current_file.as_mut() {
+                            match kind {
+                                FieldKind::Size => {
+                                    let trimmed = text.trim();
+                                    if !trimmed.is_empty() {
+                                        let size = trimmed.parse::<u64>().map_err(|_| {
+                                            format!("Failed to parse Metalink size: '{}'", trimmed)
+                                        })?;
+                                        file.size = Some(size);
+                                    }
+                                }
+                                FieldKind::Hash(hash_type) => {
+                                    let value = text.trim().to_string();
+                                    if !value.is_empty() {
+                                        file.hashes.push(ParsedHash { r#type: hash_type, value });
+                                    }
+                                }
+                                FieldKind::Url(priority) => {
+                                    let value = text.trim().to_string();
+                                    if !value.is_empty() {
+                                        file.urls.push(ParsedUrl { priority, value });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if element.local_name().as_ref() == b"file" && nested_depth == 0 {
+                    if let Some(file) = current_file.take() {
+                        files.push(file);
+                    }
+                    in_first_file = false;
+                } else {
+                    nested_depth = nested_depth.saturating_sub(1);
+                }
+            }
+            Event::Text(text) => {
+                if let Some((_, buf)) = field.as_mut() {
+                    let decoded = text
+                        .decode()
+                        .map_err(|e| format!("Failed to parse Metalink text: {}", e))?;
+                    buf.push_str(&decoded);
+                }
+            }
+            Event::CData(data) => {
+                if let Some((_, buf)) = field.as_mut() {
+                    let decoded = data
+                        .decode()
+                        .map_err(|e| format!("Failed to parse Metalink text: {}", e))?;
+                    buf.push_str(&decoded);
+                }
+            }
+            Event::GeneralRef(reference) => {
+                if let Some((_, buf)) = field.as_mut() {
+                    let raw = reference
+                        .decode()
+                        .map_err(|e| format!("Failed to parse Metalink entity: {}", e))?;
+                    if let Some(ch) = reference
+                        .resolve_char_ref()
+                        .map_err(|e| format!("Failed to parse Metalink entity: {}", e))?
+                    {
+                        buf.push(ch);
+                    } else if let Some(replacement) = quick_xml::escape::resolve_predefined_entity(&raw) {
+                        buf.push_str(replacement);
+                    } else {
+                        return Err(format!("Failed to parse Metalink: unknown entity &{};", raw));
+                    }
+                }
+            }
+            Event::Eof => {
+                if open_elements != 0 || in_first_file {
+                    return Err("Failed to parse Metalink: unexpected end of document".to_string());
+                }
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    if !saw_root {
+        return Err("Failed to parse Metalink: empty document".to_string());
+    }
+    Ok(files)
+}
 
 /// Metalink Downloader
 /// Supports Metalink 4.0 (.metalink / .meta4) format
@@ -37,7 +251,7 @@ impl MetalinkDownloader {
     }
 
     fn verify_hashes(
-        hashes: &[metalink::Hash],
+        hashes: &[ParsedHash],
         md5_hex: &str,
         sha256_hex: &str,
         sha512_hex: &str,
@@ -90,7 +304,14 @@ impl Downloader for MetalinkDownloader {
             _ = token.cancelled() => return Err("cancelled".into()),
             res = tokio::time::timeout(
                 std::time::Duration::from_secs(30),
-                client.get(url).headers(meta_headers).send(),
+                super::http_downloader::send_request_with_redirects(
+                    &client,
+                    http::Method::GET,
+                    url,
+                    meta_headers,
+                    &token,
+                    &config,
+                ),
             ) => match res {
                 Ok(Ok(resp)) => resp,
                 Ok(Err(e)) => return Err(format!("Failed to fetch Metalink file: {}", e).into()),
@@ -130,16 +351,15 @@ impl Downloader for MetalinkDownloader {
         let xml_text = String::from_utf8(xml_bytes)
             .map_err(|e| format!("Failed to read Metalink content: invalid UTF-8: {}", e))?;
 
-        // 2. Parse Metalink XML
-        let metalink = metalink::Metalink4::from_str(&xml_text)
-            .map_err(|e| format!("Failed to parse Metalink: {}", e))?;
+        // 2. Parse Metalink XML（本地最小解析器，避免引入未维护的 chrono 依赖）
+        let metalink_files = parse_metalink_xml(&xml_text)?;
 
-        if metalink.files.is_empty() {
+        if metalink_files.is_empty() {
             return Err("No file entries found in Metalink file".into());
         }
 
         // 3. Get first file entry (usually only one)
-        let file_entry = &metalink.files[0];
+        let file_entry = &metalink_files[0];
         let file_name = &file_entry.name;
 
         eprintln!("Metalink file name: {}", file_name);
@@ -198,7 +418,14 @@ impl Downloader for MetalinkDownloader {
 
             let response = match tokio::select! {
                 _ = token.cancelled() => return Err("cancelled".into()),
-                res = client.get(mirror_url).headers(headers).send() => res,
+                res = super::http_downloader::send_request_with_redirects(
+                    &client,
+                    http::Method::GET,
+                    mirror_url,
+                    headers,
+                    &token,
+                    &config,
+                ) => res,
             } {
                 Ok(resp) => resp,
                 Err(e) => {
@@ -335,5 +562,46 @@ impl Default for MetalinkDownloader {
             base: BaseDownloader::new(),
             monitor: Arc::new(PerformanceMonitor::new()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_metalink_xml_basic() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file name="a.bin">
+    <size>1024</size>
+    <hash type="sha-256">abcd</hash>
+    <url priority="2">http://mirror2/a.bin?x=1&amp;y=2</url>
+    <url priority="1">https://mirror1/a.bin</url>
+    <piece length="16384" type="sha1"><hash>deadbeef</hash></piece>
+  </file>
+  <file name="b.bin"><size>2</size></file>
+</metalink>"#;
+        let files = parse_metalink_xml(xml).unwrap();
+        assert_eq!(files.len(), 1, "只保留第一个 file 条目");
+        let f = &files[0];
+        assert_eq!(f.name, "a.bin");
+        assert_eq!(f.size, Some(1024));
+        assert_eq!(f.hashes.len(), 1, "piece 内部的 hash 不应混入 file.hashes");
+        assert_eq!(f.hashes[0].r#type.as_deref(), Some("sha-256"));
+        assert_eq!(f.hashes[0].value, "abcd");
+        assert_eq!(f.urls.len(), 2);
+        assert_eq!(f.urls[0].priority, Some(2));
+        assert_eq!(f.urls[0].value, "http://mirror2/a.bin?x=1&y=2");
+        assert_eq!(f.urls[1].priority, Some(1));
+    }
+
+    #[test]
+    fn test_parse_metalink_xml_rejects_invalid() {
+        assert!(parse_metalink_xml("").is_err());
+        assert!(parse_metalink_xml("<html></html>").is_err());
+        assert!(parse_metalink_xml("<metalink><file name=\"a\"><size>notnum</size></file></metalink>").is_err());
+        assert!(parse_metalink_xml("<metalink><file><url>&bogus;</url></file></metalink>").is_err());
+        assert!(parse_metalink_xml("<metalink><file>").is_err());
     }
 }

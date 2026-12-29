@@ -1,9 +1,8 @@
 use tokio::fs::File;
 use std::fs::File as SyncFile;
 
-const FAT32_MAX_FILE_SIZE: i64 = 4_294_967_295;
-/// 单个下载文件的硬上限（与现有 FAT32 兼容限制保持一致）
-pub const MAX_FILE_SIZE: i64 = FAT32_MAX_FILE_SIZE;
+/// 单个下载文件的安全上限（1 PiB）：不再人为限制 4GB，仅防御溢出与异常超大声明
+pub const MAX_FILE_SIZE: i64 = 1_i64 << 50;
 /// 保存路径的最大长度，避免超长路径造成日志/系统调用异常
 const MAX_SAVE_PATH_LEN: usize = 4096;
 
@@ -14,7 +13,8 @@ pub fn validate_file_size(size: i64) -> Result<(), String> {
     }
     if size > MAX_FILE_SIZE {
         return Err(format!(
-            "Insufficient storage or file exceeds FAT32 4GB limit. Please ensure target path is on NTFS/exFAT partition with enough space"
+            "File size {} exceeds maximum supported size ({} bytes)",
+            size, MAX_FILE_SIZE
         ));
     }
     Ok(())
@@ -77,6 +77,13 @@ mod tests {
         assert!(validate_file_size(MAX_FILE_SIZE + 1).is_err());
         assert!(validate_file_size(0).is_ok());
         assert!(validate_file_size(MAX_FILE_SIZE).is_ok());
+    }
+
+    #[test]
+    fn test_validate_file_size_allows_large_files_over_4gb() {
+        // 不再受旧 FAT32 4GB 上限限制
+        assert!(validate_file_size(5 * 1024 * 1024 * 1024).is_ok());
+        assert!(validate_file_size(100 * 1024 * 1024 * 1024).is_ok());
     }
 
     #[test]

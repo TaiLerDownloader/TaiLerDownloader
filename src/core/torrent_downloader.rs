@@ -39,16 +39,19 @@ impl TorrentDownloader {
         session: &Arc<Session>,
         task: &DownloadTask,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let token = self
-            .base
-            .config
-            .as_ref()
-            .unwrap()
+        let config_ref = self.base.config.as_ref().unwrap().clone();
+        let token = config_ref
             .read()
             .await
             .cancel_token
             .clone()
             .unwrap_or_else(tokio_util::sync::CancellationToken::new);
+        if !task.url.starts_with("magnet:") {
+            if let Ok(parsed_url) = url::Url::parse(&task.url) {
+                let host_policy = config_ref.read().await.host_policy.clone();
+                host_policy.validate_url(&parsed_url).await?;
+            }
+        }
         if token.is_cancelled() {
             return Err("cancelled".into());
         }

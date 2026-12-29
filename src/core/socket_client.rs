@@ -64,18 +64,20 @@ impl SocketClient {
         }
         if raw.contains("://") {
             let url = url::Url::parse(raw).ok()?;
-            if !matches!(url.scheme(), "http" | "https" | "ws" | "wss") {
-                return None;
+            // Socket 回调使用明文 TCP+JSON 行协议；拒绝 https/wss 以免误以为存在 TLS 加密
+            match url.scheme() {
+                "http" | "ws" => {}
+                "https" | "wss" => {
+                    eprintln!("Socket 回调不支持 TLS scheme '{}'，请使用 ws/wss WebSocket 回调", url.scheme());
+                    return None;
+                }
+                _ => return None,
             }
             let host = url.host_str()?;
             if host.is_empty() {
                 return None;
             }
-            let default_port = match url.scheme() {
-                "https" | "wss" => 443,
-                _ => 80,
-            };
-            let port = url.port().unwrap_or(default_port);
+            let port = url.port().unwrap_or(80);
             if port == 0 {
                 return None;
             }
@@ -261,7 +263,8 @@ mod tests {
     fn test_parse_address_valid() {
         assert_eq!(SocketClient::parse_address("127.0.0.1:9000").as_deref(), Some("127.0.0.1:9000"));
         assert_eq!(SocketClient::parse_address("http://127.0.0.1:9000/cb").as_deref(), Some("127.0.0.1:9000"));
-        assert_eq!(SocketClient::parse_address("https://example.com/cb").as_deref(), Some("example.com:443"));
+        assert_eq!(SocketClient::parse_address("ws://example.com/cb").as_deref(), Some("example.com:80"));
+        assert!(SocketClient::parse_address("https://example.com/cb").is_none());
         assert_eq!(SocketClient::parse_address("localhost:8080").as_deref(), Some("localhost:8080"));
     }
 

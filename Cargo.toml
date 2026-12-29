@@ -34,6 +34,12 @@ hex = "0.4"
 
 [patch.crates-io]
 librqbit-dualstack-sockets = { git = "https://github.com/zerx-lab/librqbit-dualstack-sockets", branch = "fix/apple-bind-device" }
+# 上游 librqbit-utp main 已升级 ringbuf 0.5.2（修复 RUSTSEC-2026-0293），固定到该修复提交
+librqbit-utp = { git = "https://github.com/ikatson/librqbit-utp", rev = "06e1c53c8df6edb2830d6aab64a6d4bed8479908" }
+# 本地补丁：移除 librqbit-dht 对未维护 chrono 的依赖（RUSTSEC-2026-0543），改用 time
+librqbit-dht = { path = "vendor/librqbit-dht" }
+# 本地补丁：移除 serde_with 中未启用的可选 chrono 依赖，避免其被解析进 Cargo.lock
+serde_with = { path = "vendor/serde_with" }
 
 [dependencies.suppaftp]
 version = "13.1.0"
@@ -58,8 +64,9 @@ default-features = false
 features = ["rust-tls"]
 optional = true
 
-[dependencies.metalink]
-version = "0.1"
+[dependencies.quick-xml]
+version = "0.41"
+default-features = false
 optional = true
 
 [dependencies.h3]
@@ -104,7 +111,7 @@ full = ["ftp", "sftp", "torrent", "metalink", "ed2k", "http3", "websocket", "soc
 ftp = ["dep:suppaftp"]
 sftp = ["dep:russh", "dep:russh-sftp"]
 torrent = ["dep:librqbit"]
-metalink = ["dep:metalink"]
+metalink = ["dep:quick-xml"]
 ed2k = []
 http3 = ["dep:h3", "dep:h3-quinn", "dep:quinn", "dep:rustls", "dep:webpki-roots"]
 websocket = ["dep:tokio-tungstenite"]

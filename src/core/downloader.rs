@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Mutex, RwLock};
@@ -11,6 +12,156 @@ use super::send_message::send_message;
 use super::performance_monitor::PerformanceMonitor;
 
 pub const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+
+/// 出站主机访问策略（SSRF 白名单 / 私有地址封禁）
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostPolicy {
+    /// 允许访问的主机名/IP 列表；空列表表示不限制（兼容旧行为）。
+    /// 支持精确匹配（`example.com`、`127.0.0.1`）与通配子域（`*.example.com`）。
+    pub allowlist: Vec<String>,
+    /// 是否禁止访问环回、私网、链路本地等私有地址及其解析结果
+    pub block_private: bool,
+}
+
+impl HostPolicy {
+    pub fn from_allowlist(entries: Vec<String>) -> Result<Self, String> {
+        if entries.len() > 1024 {
+            return Err("too many allowlist entries (max 1024)".to_string());
+        }
+        let mut normalized = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let trimmed = entry.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 255
+                || trimmed.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@' | '\\'))
+            {
+                return Err(format!("invalid allowlist host entry: {:?}", entry));
+            }
+            if let Some(suffix) = trimmed.strip_prefix("*.") {
+                if suffix.is_empty() || suffix.contains('*') {
+                    return Err(format!("invalid allowlist wildcard entry: {:?}", entry));
+                }
+            }
+            normalized.push(trimmed.to_ascii_lowercase());
+        }
+        Ok(HostPolicy { allowlist: normalized, block_private: false })
+    }
+
+    fn normalize_host(host: &str) -> String {
+        host.trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
+    }
+
+    fn host_matches(pattern: &str, host: &str) -> bool {
+        let p = Self::normalize_host(pattern);
+        if let Some(suffix) = p.strip_prefix("*.") {
+            let suffix_with_dot = format!(".{}", suffix);
+            host.len() > suffix_with_dot.len() && host.ends_with(&suffix_with_dot)
+        } else {
+            host == p
+        }
+    }
+
+    pub fn host_allowed(&self, host: &str) -> bool {
+        if self.allowlist.is_empty() {
+            return true;
+        }
+        let h = Self::normalize_host(host);
+        self.allowlist.iter().any(|pattern| Self::host_matches(pattern, &h))
+    }
+
+    pub fn is_private_ip(ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => {
+                let o = v4.octets();
+                v4.is_private()
+                    || v4.is_loopback()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || v4.is_multicast()
+                    || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10 CGNAT
+                    || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24
+                    || (o[0] == 198 && (o[1] & 0xfe) == 18) // 198.18.0.0/15 benchmarking
+            }
+            IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    return Self::is_private_ip(IpAddr::V4(v4));
+                }
+                let seg = v6.segments();
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (seg[0] & 0xfe00) == 0xfc00 // unique local fc00::/7
+                    || (seg[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+            }
+        }
+    }
+
+    pub fn validate_host(&self, host: &str) -> Result<(), String> {
+        if !self.host_allowed(host) {
+            return Err(format!("host '{}' is not in allowlist", host));
+        }
+        if self.block_private {
+            let normalized = Self::normalize_host(host);
+            if normalized == "localhost"
+                || normalized.ends_with(".localhost")
+                || normalized == "metadata.google.internal"
+            {
+                return Err(format!("host '{}' is a private/local host", host));
+            }
+            if let Ok(ip) = normalized.parse::<IpAddr>() {
+                if Self::is_private_ip(ip) {
+                    return Err(format!("host '{}' resolves to a private IP address", host));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 同步校验 URL 主机名/IP 字面量（不进行 DNS 解析）
+    pub fn validate_url_sync(&self, url: &url::Url) -> Result<(), String> {
+        let host = url.host_str().ok_or_else(|| "URL missing host".to_string())?;
+        self.validate_host(host)
+    }
+
+    /// 异步校验 URL，包含 block_private 模式下的 DNS 解析结果检查
+    pub async fn validate_url(&self, url: &url::Url) -> Result<(), String> {
+        self.validate_url_sync(url)?;
+        if !self.block_private {
+            return Ok(());
+        }
+        // host 已是 IP 字面量时 validate_url_sync 已检查
+        if url.host_str().and_then(|h| Self::normalize_host(h).parse::<IpAddr>().ok()).is_some() {
+            return Ok(());
+        }
+        let host = url.host_str().ok_or_else(|| "URL missing host".to_string())?;
+        let port = url.port_or_known_default().unwrap_or(80);
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::net::lookup_host((host, port)),
+        ).await {
+            Ok(Ok(addrs)) => {
+                for addr in addrs {
+                    if Self::is_private_ip(addr.ip()) {
+                        return Err(format!("host '{}' resolves to private IP {}", host, addr.ip()));
+                    }
+                }
+            }
+            Ok(Err(_)) => {
+                // 解析失败时后续实际请求同样会失败，此处不额外改变错误语义
+            }
+            Err(_) => {
+                return Err(format!("DNS resolution timed out while checking host '{}'", host));
+            }
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadTask {
@@ -51,6 +202,8 @@ pub struct DownloadConfig {
     pub resume_state: ResumeState,
     /// 当前下载运行使用的取消令牌（供各协议下载器读取）
     pub cancel_token: Option<tokio_util::sync::CancellationToken>,
+    /// 出站主机白名单 / 私有地址封禁策略
+    pub host_policy: HostPolicy,
 }
 
 impl DownloadConfig {
@@ -85,6 +238,7 @@ impl DownloadConfig {
             stopped: Arc::new(AtomicBool::new(false)),
             resume_state: Arc::new(std::sync::Mutex::new(HashMap::new())),
             cancel_token: None,
+            host_policy: HostPolicy::default(),
         }
     }
 }
@@ -894,6 +1048,52 @@ mod tests {
         downloader.start_download().await.unwrap();
         assert!(!downloader.is_running(), "stopped 下载器不应进入运行状态");
         assert!(!std::path::Path::new("/tmp/tld_stopped_should_not_exist.bin").exists());
+    }
+
+    #[test]
+    fn test_host_policy_allowlist_matching() {
+        let policy = HostPolicy::from_allowlist(vec![
+            "example.com".to_string(),
+            "*.cdn.example.org".to_string(),
+            "127.0.0.1".to_string(),
+        ]).unwrap();
+        assert!(policy.host_allowed("example.com"));
+        assert!(policy.host_allowed("EXAMPLE.COM"));
+        assert!(policy.host_allowed("a.cdn.example.org"));
+        assert!(policy.host_allowed("127.0.0.1"));
+        assert!(!policy.host_allowed("example.com.evil.com"));
+        assert!(!policy.host_allowed("cdn.example.org"));
+        assert!(!policy.host_allowed("evil.com"));
+
+        let empty = HostPolicy::default();
+        assert!(empty.host_allowed("anything.example"));
+    }
+
+    #[test]
+    fn test_host_policy_rejects_invalid_allowlist_entries() {
+        assert!(HostPolicy::from_allowlist(vec!["http://example.com".to_string()]).is_err());
+        assert!(HostPolicy::from_allowlist(vec!["bad host".to_string()]).is_err());
+        assert!(HostPolicy::from_allowlist(vec!["*.".to_string()]).is_err());
+        assert!(HostPolicy::from_allowlist(vec!["".to_string()]).is_err());
+    }
+
+    #[test]
+    fn test_host_policy_block_private() {
+        let policy = HostPolicy { allowlist: vec![], block_private: true };
+        assert!(policy.validate_host("localhost").is_err());
+        assert!(policy.validate_host("foo.localhost").is_err());
+        assert!(policy.validate_host("127.0.0.1").is_err());
+        assert!(policy.validate_host("10.1.2.3").is_err());
+        assert!(policy.validate_host("172.16.0.1").is_err());
+        assert!(policy.validate_host("192.168.1.1").is_err());
+        assert!(policy.validate_host("169.254.169.254").is_err());
+        assert!(policy.validate_host("100.64.0.1").is_err());
+        assert!(policy.validate_host("::1").is_err());
+        assert!(policy.validate_host("fe80::1").is_err());
+        assert!(policy.validate_host("fd00::1").is_err());
+        assert!(policy.validate_host("::ffff:127.0.0.1").is_err());
+        assert!(policy.validate_host("8.8.8.8").is_ok());
+        assert!(policy.validate_host("example.com").is_ok());
     }
 
     #[tokio::test]

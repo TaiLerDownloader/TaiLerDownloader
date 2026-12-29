@@ -98,6 +98,8 @@ impl HTTP3Downloader {
         if url.scheme() != "https" {
             return Err("HTTP/3 requires an https:// URL".into());
         }
+        let host_policy = config.read().await.host_policy.clone();
+        host_policy.validate_url(&url).await?;
 
         let host = url.host_str()
             .ok_or("URL missing host")?

@@ -330,16 +330,48 @@ class RangeRequestHandler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self._record_request()
         path = urlparse(self.path).path
+        if path in ("/empty", "/redirect-same", "/redirect-file", "/redirect-cross"):
+            if path == "/empty":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if path == "/redirect-same":
+                self.send_response(302)
+                self.send_header("Location", "/auth/tiny_1kb.bin")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if path == "/redirect-file":
+                self.send_response(302)
+                self.send_header("Location", "file:///etc/passwd")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            from urllib.parse import parse_qs
+            ports = parse_qs(urlparse(self.path).query).get("port", [])
+            try:
+                target_port = int(ports[0])
+                assert 0 < target_port < 65536
+            except (IndexError, ValueError, AssertionError):
+                self.send_error(400, "Bad port")
+                return
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{target_port}/file.bin")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if self._handle_meta4_special(path, head_only=True):
             return
         if path == "/stall":
             self._serve_stall(head_only=True)
             return
         if path.startswith("/huge/"):
-            # 声明 5GiB 的远端文件大小，用于验证程序在创建文件前拒绝超限文件
+            # 声明超过安全上限的远端文件大小，用于验证程序在创建文件前拒绝超限文件
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(5 * 1024 * 1024 * 1024))
+            self.send_header("Content-Length", str((1 << 50) + 1))
             self.send_header("Accept-Ranges", "bytes")
             self.end_headers()
             return
@@ -383,6 +415,38 @@ class RangeRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self._record_request()
         path = urlparse(self.path).path
+        if path in ("/empty", "/redirect-same", "/redirect-file", "/redirect-cross"):
+            if path == "/empty":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if path == "/redirect-same":
+                self.send_response(302)
+                self.send_header("Location", "/auth/tiny_1kb.bin")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if path == "/redirect-file":
+                self.send_response(302)
+                self.send_header("Location", "file:///etc/passwd")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            from urllib.parse import parse_qs
+            ports = parse_qs(urlparse(self.path).query).get("port", [])
+            try:
+                target_port = int(ports[0])
+                assert 0 < target_port < 65536
+            except (IndexError, ValueError, AssertionError):
+                self.send_error(400, "Bad port")
+                return
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{target_port}/file.bin")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
 
         if path == "/manifest.json":
             self._send_json(self.server.manifest)
@@ -410,7 +474,7 @@ class RangeRequestHandler(BaseHTTPRequestHandler):
                 pass
             return
         if path.startswith("/huge/"):
-            total = 5 * 1024 * 1024 * 1024
+            total = (1 << 50) + 1
             if self.headers.get("Range"):
                 self.send_response(206)
                 self.send_header("Content-Type", "application/octet-stream")
