@@ -717,11 +717,11 @@ jobs:
           retention-days: 30
 
   # ═══════════════════════════════════════════════════════════════
-  #  测试 (Linux 原生，独立于其他系统；构建未成功或无产物则主动失败)
+  #  测试 (Linux 原生，仅 build-linux 成功时运行；产物缺失则失败)
   # ═══════════════════════════════════════════════════════════════
   test-linux:
     needs: build-linux
-    if: ${{ always() }}
+    if: ${{ needs.build-linux.result == 'success' }}
     runs-on: ubuntu-latest
     name: 测试 (ubuntu-latest)
 
@@ -729,25 +729,19 @@ jobs:
       - name: 📥 检出代码
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: 🔍 检查构建结果与产物
+      - name: 🔍 检查产物是否存在
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          BUILD_RESULT="${{ needs.build-linux.result }}"
           ARTIFACT_NAME="TaiLerDownloader.so"
-          echo "build-linux 结果: $BUILD_RESULT"
-          if [ "$BUILD_RESULT" != "success" ]; then
-            echo "::error::build-linux 构建未成功（$BUILD_RESULT），Linux 测试主动失败"
-            exit 1
-          fi
           FOUND=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" --paginate \
             --jq ".artifacts[] | select(.name == \"${ARTIFACT_NAME}\" and (.expired | not)) | .name")
           if [ -z "$FOUND" ]; then
-            echo "::error::未找到产物 ${ARTIFACT_NAME}，Linux 测试主动失败"
+            echo "::error::build-linux 成功但未找到产物 ${ARTIFACT_NAME}，测试失败"
             exit 1
           fi
-          echo "✅ 构建成功且产物存在: ${ARTIFACT_NAME}"
+          echo "✅ 产物存在: ${ARTIFACT_NAME}"
 
       - name: 📥 下载构建产物
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -798,11 +792,11 @@ jobs:
           python -m pytest test/ -v --tb=short
 
   # ═══════════════════════════════════════════════════════════════
-  #  测试 (Windows 原生，独立于其他系统；构建未成功或无产物则主动失败)
+  #  测试 (Windows 原生，仅 build-windows 成功时运行；产物缺失则失败)
   # ═══════════════════════════════════════════════════════════════
   test-windows:
     needs: build-windows
-    if: ${{ always() }}
+    if: ${{ needs.build-windows.result == 'success' }}
     runs-on: windows-latest
     name: 测试 (windows-latest)
 
@@ -810,25 +804,19 @@ jobs:
       - name: 📥 检出代码
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: 🔍 检查构建结果与产物
+      - name: 🔍 检查产物是否存在
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          BUILD_RESULT="${{ needs.build-windows.result }}"
           ARTIFACT_NAME="TaiLerDownloader.dll"
-          echo "build-windows 结果: $BUILD_RESULT"
-          if [ "$BUILD_RESULT" != "success" ]; then
-            echo "::error::build-windows 构建未成功（$BUILD_RESULT），Windows 测试主动失败"
-            exit 1
-          fi
           FOUND=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" --paginate \
             --jq ".artifacts[] | select(.name == \"${ARTIFACT_NAME}\" and (.expired | not)) | .name")
           if [ -z "$FOUND" ]; then
-            echo "::error::未找到产物 ${ARTIFACT_NAME}，Windows 测试主动失败"
+            echo "::error::build-windows 成功但未找到产物 ${ARTIFACT_NAME}，测试失败"
             exit 1
           fi
-          echo "✅ 构建成功且产物存在: ${ARTIFACT_NAME}"
+          echo "✅ 产物存在: ${ARTIFACT_NAME}"
 
       - name: 📥 下载构建产物
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -879,11 +867,11 @@ jobs:
           python -m pytest test/ -v --tb=short
 
   # ═══════════════════════════════════════════════════════════════
-  #  测试 (macOS 原生，独立于 Linux/Windows 测试；构建未成功或无产物则主动失败)
+  #  测试 (macOS 原生，仅 build-macos 成功时运行；产物缺失则失败)
   # ═══════════════════════════════════════════════════════════════
   test-macos:
     needs: build-macos
-    if: ${{ always() }}
+    if: ${{ needs.build-macos.result == 'success' }}
     runs-on: macos-latest
     name: 测试 (macos-latest)
 
@@ -891,25 +879,19 @@ jobs:
       - name: 📥 检出代码
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: 🔍 检查构建结果与产物
+      - name: 🔍 检查产物是否存在
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          BUILD_RESULT="${{ needs.build-macos.result }}"
           ARTIFACT_NAME="TaiLerDownloader_arm64.dylib"
-          echo "build-macos 结果: $BUILD_RESULT"
-          if [ "$BUILD_RESULT" != "success" ]; then
-            echo "::error::build-macos 构建未成功（$BUILD_RESULT），macOS 测试主动失败"
-            exit 1
-          fi
           FOUND=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" --paginate \
             --jq ".artifacts[] | select(.name == \"${ARTIFACT_NAME}\" and (.expired | not)) | .name")
           if [ -z "$FOUND" ]; then
-            echo "::error::未找到产物 ${ARTIFACT_NAME}，macOS 测试主动失败"
+            echo "::error::build-macos 成功但未找到产物 ${ARTIFACT_NAME}，测试失败"
             exit 1
           fi
-          echo "✅ 构建成功且产物存在: ${ARTIFACT_NAME}"
+          echo "✅ 产物存在: ${ARTIFACT_NAME}"
 
       - name: 📥 下载构建产物
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -965,7 +947,7 @@ jobs:
   #  发布 Release (仅在 tag 推送时触发)
   # ═══════════════════════════════════════════════════════════════
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ success() && startsWith(github.ref, 'refs/tags/v') }}
     needs: [build-linux, build-windows, build-macos, build-android, build-ios, test-linux, test-windows, test-macos]
     runs-on: ubuntu-latest
     name: 📦 发布 Release
