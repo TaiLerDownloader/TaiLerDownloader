@@ -351,6 +351,170 @@ fn Java_com_tthsd_TTHSDLibrary_stopDownload_impl<'local>(
     }
 }
 
+/// JNI 函数: 设置限速（字节/秒，0 表示不限速）
+#[cfg(feature = "android")]
+fn Java_com_tthsd_TTHSDLibrary_setSpeedLimit_impl<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass,
+    id: jint,
+    speed_limit_bps: jni::sys::jlong,
+) -> jint {
+    if speed_limit_bps < 0 {
+        return -1;
+    }
+    match super::export::lookup_downloader(id) {
+        Some(d) => {
+            super::export::block_on(async {
+                d.config.write().await.speed_limit_bps = speed_limit_bps as u64;
+            });
+            0
+        }
+        None => -1,
+    }
+}
+
+/// JNI 函数: 设置代理（仅允许 http/https，空串清除代理）
+#[cfg(feature = "android")]
+fn Java_com_tthsd_TTHSDLibrary_setProxy_impl<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass,
+    id: jint,
+    proxy_url: jni::objects::JString<'local>,
+) -> jint {
+    let raw = jstring_to_string(&mut env, &proxy_url);
+    let proxy = match raw {
+        Some(s) if !s.trim().is_empty() => match super::http_downloader::validate_proxy_url(&s) {
+            Ok(valid) if !valid.is_empty() => Some(valid),
+            Ok(_) => None,
+            Err(e) => {
+                eprintln!("JNI proxy_url 被拒绝: {}", e);
+                return -1;
+            }
+        },
+        _ => None,
+    };
+    match super::export::lookup_downloader(id) {
+        Some(d) => {
+            super::export::block_on(async {
+                d.config.write().await.proxy_url = proxy;
+            });
+            0
+        }
+        None => -1,
+    }
+}
+
+/// JNI 函数: 设置重试参数
+#[cfg(feature = "android")]
+fn Java_com_tthsd_TTHSDLibrary_setRetryConfig_impl<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass,
+    id: jint,
+    max_retries: jint,
+    retry_delay_ms: jni::sys::jlong,
+    max_retry_delay_ms: jni::sys::jlong,
+) -> jint {
+    if max_retries < 0 || retry_delay_ms < 0 || max_retry_delay_ms < 0 {
+        return -1;
+    }
+    match super::export::lookup_downloader(id) {
+        Some(d) => {
+            super::export::block_on(async {
+                let mut config = d.config.write().await;
+                config.max_retries = max_retries as usize;
+                config.retry_delay_ms = retry_delay_ms as u64;
+                config.max_retry_delay_ms = max_retry_delay_ms as u64;
+            });
+            0
+        }
+        None => -1,
+    }
+}
+
+/// JNI 函数: 设置主机访问白名单（JSON 字符串数组；空/nulla 表示清空）
+#[cfg(feature = "android")]
+fn Java_com_tthsd_TTHSDLibrary_setHostAllowlist_impl<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass,
+    id: jint,
+    allowlist_json: jni::objects::JString<'local>,
+) -> jint {
+    let entries: Vec<String> = match jstring_to_string(&mut env, &allowlist_json) {
+        None => Vec::new(),
+        Some(raw) if raw.trim().is_empty() => Vec::new(),
+        Some(raw) => match serde_json::from_str::<Vec<String>>(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("JNI host allowlist JSON 无效: {:?}", e);
+                return -1;
+            }
+        },
+    };
+    let parsed = match super::downloader::HostPolicy::from_allowlist(entries) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("JNI host allowlist 被拒绝: {}", e);
+            return -1;
+        }
+    };
+    match super::export::lookup_downloader(id) {
+        Some(d) => {
+            super::export::block_on(async {
+                let mut cfg = d.config.write().await;
+                cfg.host_policy.allowlist = parsed.allowlist;
+            });
+            0
+        }
+        None => -1,
+    }
+}
+
+/// JNI 函数: 是否禁止访问环回/私网/链路本地等私有地址
+#[cfg(feature = "android")]
+fn Java_com_tthsd_TTHSDLibrary_setBlockPrivateHosts_impl<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass,
+    id: jint,
+    block_private: jboolean,
+) -> jint {
+    match super::export::lookup_downloader(id) {
+        Some(d) => {
+            let flag = block_private != jni::sys::JNI_FALSE;
+            super::export::block_on(async {
+                d.config.write().await.host_policy.block_private = flag;
+            });
+            0
+        }
+        None => -1,
+    }
+}
+
+/// JNI 函数: 设置覆盖策略（0=原子覆盖，1=已存在则失败）
+#[cfg(feature = "android")]
+fn Java_com_tthsd_TTHSDLibrary_setOverwritePolicy_impl<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass,
+    id: jint,
+    policy_code: jint,
+) -> jint {
+    let policy = match super::file_utils::OverwritePolicy::from_code(policy_code) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("JNI overwrite policy 无效: {}", e);
+            return -1;
+        }
+    };
+    match super::export::lookup_downloader(id) {
+        Some(d) => {
+            super::export::block_on(async {
+                d.config.write().await.overwrite_policy = policy;
+            });
+            0
+        }
+        None => -1,
+    }
+}
+
 // ── JNI 导出包装：统一 catch_unwind，保证 panic 不跨越 JNI 边界 ──
 
 #[cfg(feature = "android")]
@@ -442,4 +606,78 @@ pub extern "C" fn Java_com_tthsd_TTHSDLibrary_stopDownload<'local>(
     id: jint,
 ) -> jint {
     super::export::ffi_guard(-1, || Java_com_tthsd_TTHSDLibrary_stopDownload_impl(_env, _class, id))
+}
+
+#[cfg(feature = "android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_tthsd_TTHSDLibrary_setSpeedLimit<'local>(
+    env: EnvUnowned<'local>,
+    _class: JClass,
+    id: jint,
+    speed_limit_bps: jni::sys::jlong,
+) -> jint {
+    super::export::ffi_guard(-1, || Java_com_tthsd_TTHSDLibrary_setSpeedLimit_impl(env, _class, id, speed_limit_bps))
+}
+
+#[cfg(feature = "android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_tthsd_TTHSDLibrary_setProxy<'local>(
+    env: EnvUnowned<'local>,
+    _class: JClass,
+    id: jint,
+    proxy_url: jni::objects::JString<'local>,
+) -> jint {
+    super::export::ffi_guard(-1, || Java_com_tthsd_TTHSDLibrary_setProxy_impl(env, _class, id, proxy_url))
+}
+
+#[cfg(feature = "android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_tthsd_TTHSDLibrary_setRetryConfig<'local>(
+    env: EnvUnowned<'local>,
+    _class: JClass,
+    id: jint,
+    max_retries: jint,
+    retry_delay_ms: jni::sys::jlong,
+    max_retry_delay_ms: jni::sys::jlong,
+) -> jint {
+    super::export::ffi_guard(-1, || {
+        Java_com_tthsd_TTHSDLibrary_setRetryConfig_impl(env, _class, id, max_retries, retry_delay_ms, max_retry_delay_ms)
+    })
+}
+
+#[cfg(feature = "android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_tthsd_TTHSDLibrary_setHostAllowlist<'local>(
+    env: EnvUnowned<'local>,
+    _class: JClass,
+    id: jint,
+    allowlist_json: jni::objects::JString<'local>,
+) -> jint {
+    super::export::ffi_guard(-1, || Java_com_tthsd_TTHSDLibrary_setHostAllowlist_impl(env, _class, id, allowlist_json))
+}
+
+#[cfg(feature = "android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_tthsd_TTHSDLibrary_setBlockPrivateHosts<'local>(
+    env: EnvUnowned<'local>,
+    _class: JClass,
+    id: jint,
+    block_private: jboolean,
+) -> jint {
+    super::export::ffi_guard(-1, || {
+        Java_com_tthsd_TTHSDLibrary_setBlockPrivateHosts_impl(env, _class, id, block_private)
+    })
+}
+
+#[cfg(feature = "android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_tthsd_TTHSDLibrary_setOverwritePolicy<'local>(
+    env: EnvUnowned<'local>,
+    _class: JClass,
+    id: jint,
+    policy_code: jint,
+) -> jint {
+    super::export::ffi_guard(-1, || {
+        Java_com_tthsd_TTHSDLibrary_setOverwritePolicy_impl(env, _class, id, policy_code)
+    })
 }

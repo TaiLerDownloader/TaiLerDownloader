@@ -98,11 +98,24 @@ impl HTTP3Downloader {
         if url.scheme() != "https" {
             return Err("HTTP/3 requires an https:// URL".into());
         }
+        // HTTP/3（QUIC）不走 HTTP 代理：配置代理时必须回退到 HTTP 下载器，避免绕过代理
+        let proxy_configured = config
+            .read()
+            .await
+            .proxy_url
+            .as_deref()
+            .map(|p| !p.trim().is_empty())
+            .unwrap_or(false);
+        if proxy_configured {
+            return Err("HTTP/3 skipped because proxy is configured; falling back to HTTP".into());
+        }
         let host_policy = config.read().await.host_policy.clone();
         host_policy.validate_url(&url).await?;
 
         let host = url.host_str()
             .ok_or("URL missing host")?
+            .trim_start_matches('[')
+            .trim_end_matches(']')
             .to_string();
         let port = url.port().unwrap_or(443);
         let path = url.path().to_string();
@@ -315,6 +328,26 @@ impl Default for HTTP3Downloader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_http3_skips_when_proxy_configured() {
+        use super::super::downloader::{DownloadConfig, DownloadTask};
+        let task = DownloadTask {
+            url: "https://example.invalid/file.bin".to_string(),
+            save_path: "/tmp/tld_h3_proxy.bin".to_string(),
+            show_name: "h3".to_string(),
+            id: "1".to_string(),
+            headers: std::collections::HashMap::new(),
+        };
+        let mut cfg = DownloadConfig::new(
+            vec![task.clone()], 1, 1, None, false, None, None, "ua".to_string(), std::collections::HashMap::new(),
+        );
+        cfg.proxy_url = Some("http://127.0.0.1:8080".to_string());
+        let config = Arc::new(RwLock::new(cfg));
+        let mut d = HTTP3Downloader::new(config).await;
+        let err = d.download_h3(&task).await.unwrap_err().to_string();
+        assert!(err.contains("proxy"), "配置代理时 HTTP/3 应回退 HTTP: {}", err);
+    }
 
     #[tokio::test]
     async fn test_build_quic_endpoint_succeeds_in_runtime() {

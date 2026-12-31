@@ -85,20 +85,61 @@ impl HostPolicy {
                     || v4.is_unspecified()
                     || v4.is_broadcast()
                     || v4.is_multicast()
+                    || o[0] == 0 // 0.0.0.0/8 "this network"
                     || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10 CGNAT
-                    || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24
+                    || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24 IETF protocol assignments
+                    || (o[0] == 192 && o[1] == 0 && o[2] == 2) // 192.0.2.0/24 TEST-NET-1
+                    || (o[0] == 192 && o[1] == 88 && o[2] == 99) // 192.88.99.0/24 6to4 relay
                     || (o[0] == 198 && (o[1] & 0xfe) == 18) // 198.18.0.0/15 benchmarking
+                    || (o[0] == 198 && o[1] == 51 && o[2] == 100) // 198.51.100.0/24 TEST-NET-2
+                    || (o[0] == 203 && o[1] == 0 && o[2] == 113) // 203.0.113.0/24 TEST-NET-3
+                    || o[0] >= 240 // 240.0.0.0/4 reserved
             }
             IpAddr::V6(v6) => {
                 if let Some(v4) = v6.to_ipv4_mapped() {
                     return Self::is_private_ip(IpAddr::V4(v4));
                 }
                 let seg = v6.segments();
+                // IPv4-compatible (::a.b.c.d) 形式
+                if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0
+                    && (seg[6] != 0 || seg[7] != 0)
+                {
+                    let v4 = std::net::Ipv4Addr::new(
+                        (seg[6] >> 8) as u8,
+                        (seg[6] & 0xff) as u8,
+                        (seg[7] >> 8) as u8,
+                        (seg[7] & 0xff) as u8,
+                    );
+                    return Self::is_private_ip(IpAddr::V4(v4));
+                }
+                // NAT64 64:ff9b::/96 内嵌 IPv4
+                if seg[0] == 0x64 && seg[1] == 0xff9b && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
+                    let v4 = std::net::Ipv4Addr::new(
+                        (seg[6] >> 8) as u8,
+                        (seg[6] & 0xff) as u8,
+                        (seg[7] >> 8) as u8,
+                        (seg[7] & 0xff) as u8,
+                    );
+                    return Self::is_private_ip(IpAddr::V4(v4));
+                }
+                // 6to4 2002::/16 内嵌 IPv4（第 2、3 段）
+                if seg[0] == 0x2002 {
+                    let v4 = std::net::Ipv4Addr::new(
+                        (seg[1] >> 8) as u8,
+                        (seg[1] & 0xff) as u8,
+                        (seg[2] >> 8) as u8,
+                        (seg[2] & 0xff) as u8,
+                    );
+                    if Self::is_private_ip(IpAddr::V4(v4)) {
+                        return true;
+                    }
+                }
                 v6.is_loopback()
                     || v6.is_unspecified()
                     || v6.is_multicast()
                     || (seg[0] & 0xfe00) == 0xfc00 // unique local fc00::/7
                     || (seg[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+                    || (seg[0] & 0xffc0) == 0xfec0 // site-local fec0::/10 (deprecated)
             }
         }
     }
@@ -153,8 +194,9 @@ impl HostPolicy {
                     }
                 }
             }
-            Ok(Err(_)) => {
-                // 解析失败时后续实际请求同样会失败，此处不额外改变错误语义
+            Ok(Err(e)) => {
+                // 解析失败时 fail-closed，避免用错误/空解析结果绕过私网封禁
+                return Err(format!("DNS resolution failed while checking host '{}': {}", host, e));
             }
             Err(_) => {
                 return Err(format!("DNS resolution timed out while checking host '{}'", host));
@@ -240,6 +282,8 @@ pub struct DownloadConfig {
     pub host_policy: HostPolicy,
     /// 目标文件已存在时的覆盖策略（默认原子覆盖）
     pub overwrite_policy: OverwritePolicy,
+    /// 每个 save_path 当前保留的 staging 临时文件路径（用于暂停/失败后的断点续传）
+    pub active_staging: Arc<std::sync::Mutex<HashMap<String, std::path::PathBuf>>>,
 }
 
 impl DownloadConfig {
@@ -276,6 +320,7 @@ impl DownloadConfig {
             cancel_token: None,
             host_policy: HostPolicy::default(),
             overwrite_policy: OverwritePolicy::default(),
+            active_staging: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 }
@@ -290,24 +335,53 @@ impl RateLimiter {
         RateLimiter { next: tokio::sync::Mutex::new(tokio::time::Instant::now()) }
     }
 
+    /// 令牌桶式限速：分段等待并在等待期间重新读取配置，
+    /// 使运行中 set_speed_limit（尤其改为 0 解除限速或调大）能迅速生效。
     pub async fn throttle(&self, config: &Arc<RwLock<DownloadConfig>>, bytes: u64) {
         if bytes == 0 {
             return;
         }
-        let limit = { config.read().await.speed_limit_bps };
-        if limit == 0 {
-            return;
-        }
-        let wait_until = {
-            let mut next = self.next.lock().await;
+        let slice = std::time::Duration::from_millis(50);
+        loop {
+            let limit = { config.read().await.speed_limit_bps };
+            if limit == 0 {
+                return;
+            }
+            let deadline = {
+                let mut next = self.next.lock().await;
+                let now = tokio::time::Instant::now();
+                let start = (*next).max(now);
+                let duration = std::time::Duration::from_secs_f64(bytes as f64 / limit as f64);
+                let wait_until = start + duration;
+                *next = wait_until;
+                wait_until
+            };
             let now = tokio::time::Instant::now();
-            let start = (*next).max(now);
-            let duration = std::time::Duration::from_secs_f64(bytes as f64 / limit as f64);
-            let wait_until = start + duration;
-            *next = wait_until;
-            wait_until
-        };
-        tokio::time::sleep_until(wait_until).await;
+            if deadline <= now {
+                return;
+            }
+            loop {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return;
+                }
+                let current_limit = { config.read().await.speed_limit_bps };
+                if current_limit == 0 {
+                    // 取消限速：清空历史排期立即放行
+                    let mut next = self.next.lock().await;
+                    *next = tokio::time::Instant::now();
+                    return;
+                }
+                if current_limit != limit {
+                    // 限速变更：重置排期并按新限速重新计算，避免旧的超长等待继续阻塞
+                    let mut next = self.next.lock().await;
+                    *next = tokio::time::Instant::now();
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                tokio::time::sleep(remaining.min(slice)).await;
+            }
+        }
     }
 }
 
@@ -374,6 +448,8 @@ pub struct HSDownloader {
     pub monitor: Arc<PerformanceMonitor>,
     /// pause 请求标记：处理 pause 与 start 并发时的窗口竞态
     pub pause_requested: Arc<AtomicBool>,
+    /// 记录最近一次启动是否为并行模式，供 resume 延续相同执行语义
+    pub last_multiple: Arc<AtomicBool>,
 }
 
 impl HSDownloader {
@@ -431,6 +507,7 @@ impl HSDownloader {
             global_started: Arc::new(AtomicBool::new(false)),
             monitor,
             pause_requested: Arc::new(AtomicBool::new(false)),
+            last_multiple: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -528,6 +605,14 @@ impl HSDownloader {
             socket_client.lock().await.start();
         }
 
+        // 并行/顺序语义：resume 延续首次启动时的模式
+        let multiple = if resume {
+            self.last_multiple.load(Ordering::SeqCst)
+        } else {
+            self.last_multiple.store(multiple, Ordering::SeqCst);
+            multiple
+        };
+
         if !resume {
             self.started_tasks.lock().await.clear();
             self.completed_tasks.lock().await.clear();
@@ -535,6 +620,27 @@ impl HSDownloader {
                 rs.clear();
             }
             self.global_started.store(false, Ordering::SeqCst);
+        }
+
+        let tasks = {
+            let config = self.config.read().await;
+            config.tasks.clone()
+        };
+        let total = tasks.len();
+        let completed_snapshot = self.completed_tasks.lock().await.clone();
+        let tasks_to_run: Vec<(usize, DownloadTask)> = tasks
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| !(resume && completed_snapshot.contains(index)))
+            .collect();
+
+        // 没有剩余任务（例如完成后再次 resume）：直接退出，不重复发送 Start/End 事件
+        if tasks_to_run.is_empty() {
+            *self.cancel_token.lock().await = None;
+            self.config.write().await.cancel_token = None;
+            self.running.store(false, Ordering::SeqCst);
+            self.run_notify.notify_waiters();
+            return Ok(());
         }
 
         if !self.global_started.swap(true, Ordering::SeqCst) {
@@ -548,46 +654,73 @@ impl HSDownloader {
             let _ = send_message(event, HashMap::new(), &self.config, &self.ws_client, &self.socket_client).await;
         }
 
-        let tasks = {
-            let config = self.config.read().await;
-            config.tasks.clone()
-        };
-        let total = tasks.len();
-        let completed_snapshot = self.completed_tasks.lock().await.clone();
-
         let mut join_set = tokio::task::JoinSet::new();
 
-        for (index, task) in tasks.into_iter().enumerate() {
-            if resume && completed_snapshot.contains(&index) {
-                continue;
+        if multiple {
+            for (index, task) in tasks_to_run {
+                let emit_start_one = {
+                    let mut started = self.started_tasks.lock().await;
+                    if started.contains(&index) {
+                        false
+                    } else {
+                        started.insert(index);
+                        true
+                    }
+                };
+                let token_clone = token.clone();
+                let config = self.config.clone();
+                let ws_client = self.ws_client.clone();
+                let socket_client = self.socket_client.clone();
+                let completed_tasks = self.completed_tasks.clone();
+
+                join_set.spawn(async move {
+                    Self::download_task(
+                        task,
+                        index,
+                        total,
+                        token_clone,
+                        config,
+                        ws_client,
+                        socket_client,
+                        emit_start_one,
+                        completed_tasks,
+                    ).await
+                });
             }
-            let emit_start_one = {
-                let mut started = self.started_tasks.lock().await;
-                if started.contains(&index) {
-                    false
-                } else {
-                    started.insert(index);
-                    true
-                }
-            };
+        } else {
+            // 顺序下载：单任务按顺序逐个执行（start_download 的既有语义）
             let token_clone = token.clone();
             let config = self.config.clone();
             let ws_client = self.ws_client.clone();
             let socket_client = self.socket_client.clone();
             let completed_tasks = self.completed_tasks.clone();
-
+            let started_tasks = self.started_tasks.clone();
             join_set.spawn(async move {
-                Self::download_task(
-                    task,
-                    index,
-                    total,
-                    token_clone,
-                    config,
-                    ws_client,
-                    socket_client,
-                    emit_start_one,
-                    completed_tasks,
-                ).await
+                for (index, task) in tasks_to_run {
+                    if token_clone.is_cancelled() {
+                        break;
+                    }
+                    let emit_start_one = {
+                        let mut started = started_tasks.lock().await;
+                        if started.contains(&index) {
+                            false
+                        } else {
+                            started.insert(index);
+                            true
+                        }
+                    };
+                    Self::download_task(
+                        task,
+                        index,
+                        total,
+                        token_clone.clone(),
+                        config.clone(),
+                        ws_client.clone(),
+                        socket_client.clone(),
+                        emit_start_one,
+                        completed_tasks.clone(),
+                    ).await;
+                }
             });
         }
 
@@ -766,7 +899,7 @@ impl HSDownloader {
                     last_error = None;
                     break;
                 }
-                let mut downloader = super::get_downloader::get_downloader(config.clone()).await;
+                let mut downloader = super::get_downloader::get_downloader_for_task(config.clone(), &task).await;
                 let result = downloader.download(&task).await;
 
                 match result {
@@ -946,6 +1079,21 @@ impl HSDownloader {
             token.cancel();
         }
         self.wait_until_stopped().await;
+
+        // 清理未完成的 staging 临时文件与续传状态（stop 为终止语义）
+        {
+            let (active_staging, resume_state) = {
+                let cfg = self.config.read().await;
+                (cfg.active_staging.clone(), cfg.resume_state.clone())
+            };
+            let mut map = active_staging.lock().unwrap_or_else(|e| e.into_inner());
+            for (_, path) in map.drain() {
+                let _ = std::fs::remove_file(path);
+            }
+            if let Ok(mut rs) = resume_state.lock() {
+                rs.clear();
+            }
+        }
 
         // 关闭网络连接
         #[cfg(feature = "websocket")]
@@ -1147,8 +1295,49 @@ mod tests {
         assert!(policy.validate_host("fe80::1").is_err());
         assert!(policy.validate_host("fd00::1").is_err());
         assert!(policy.validate_host("::ffff:127.0.0.1").is_err());
+        assert!(policy.validate_host("0.1.2.3").is_err());
+        assert!(policy.validate_host("192.0.2.1").is_err());
+        assert!(policy.validate_host("198.51.100.7").is_err());
+        assert!(policy.validate_host("203.0.113.9").is_err());
+        assert!(policy.validate_host("240.0.0.1").is_err());
+        assert!(policy.validate_host("fec0::1").is_err());
+        assert!(policy.validate_host("2002:7f00:0001::1").is_err()); // 6to4 embedding 127.0.0.1
+        assert!(policy.validate_host("64:ff9b::c0a8:0101").is_err()); // NAT64 embedding 192.168.1.1
         assert!(policy.validate_host("8.8.8.8").is_ok());
+        assert!(policy.validate_host("93.184.216.34").is_ok());
         assert!(policy.validate_host("example.com").is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_rate_limiter_reacts_to_runtime_limit_change() {
+        let task = DownloadTask {
+            url: "http://127.0.0.1:1/never.bin".to_string(),
+            save_path: "/tmp/tld_rate_change.bin".to_string(),
+            show_name: "test".to_string(),
+            id: "1".to_string(),
+            headers: HashMap::new(),
+        };
+        let config = Arc::new(RwLock::new(DownloadConfig::new(
+            vec![task], 1, 1, None, false, None, None, UA.to_string(), HashMap::new(),
+        )));
+        config.write().await.speed_limit_bps = 1;
+        let limiter = Arc::new(RateLimiter::new());
+        let cfg2 = config.clone();
+        let lim2 = limiter.clone();
+        let handle = tokio::spawn(async move {
+            lim2.throttle(&cfg2, 1000).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        config.write().await.speed_limit_bps = 0;
+        let finished = tokio::time::timeout(std::time::Duration::from_millis(800), handle).await;
+        assert!(finished.is_ok(), "运行中改限速为 0 应立即解除限速等待");
+    }
+
+    #[tokio::test]
+    async fn test_validate_url_dns_failure_is_fail_closed() {
+        let policy = HostPolicy { allowlist: vec![], block_private: true };
+        let url = url::Url::parse("http://nonexistent-host-for-tld.invalid/").unwrap();
+        assert!(policy.validate_url(&url).await.is_err(), "DNS 解析失败时 block_private 应 fail-closed");
     }
 
     #[tokio::test]

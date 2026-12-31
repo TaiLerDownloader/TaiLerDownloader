@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 use super::downloader_interface::{Downloader, BaseDownloader};
 use super::downloader::{DownloadTask, DownloadChunk, DownloadConfig, HostPolicy, RateLimiter, UA};
 use super::performance_monitor::PerformanceMonitor;
-use super::file_utils::{check_target_for_write, create_download_file, open_download_file_rw, validate_file_size, validate_save_path, OverwritePolicy, StagedFile};
+use super::file_utils::{check_target_for_write, open_download_file_rw, validate_file_size, validate_save_path, OverwritePolicy, StagedFile};
 
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// 等待响应头的超时时间，防止服务端接受连接后长时间不返回响应
@@ -207,6 +207,14 @@ pub(crate) async fn get_client_with_policy(
     block_private: bool,
 ) -> Result<Client, Box<dyn std::error::Error + Send + Sync>> {
     let proxy_key = validate_proxy_url(proxy_url.unwrap_or(""))?;
+    // 代理模式下目标主机由代理侧解析，客户端 DNS 层封禁无法约束目标 IP；
+    // 为避免代理成为 DNS rebinding / 私网访问绕过路径，block_private 与代理组合直接拒绝。
+    if block_private && !proxy_key.is_empty() {
+        return Err(
+            "proxy cannot be combined with block_private host policy (would bypass DNS rebinding protection)"
+                .into(),
+        );
+    }
     let cache_key = format!("{}|block_private={}", proxy_key, block_private);
     {
         let cache = CLIENT_CACHE.lock().await;
@@ -532,7 +540,9 @@ impl HTTPDownloader {
         let config = self.base.config.as_ref().unwrap();
         let proxy = current_proxy(config).await;
         let client = get_client_for_config(config, proxy.as_deref()).await?;
-        let headers = build_request_headers(config, task, None).await?;
+        // HEAD 探测不得携带用户自定义 Range（会导致 Content-Length=0/206 或探测异常）
+        let mut headers = build_request_headers(config, task, None).await?;
+        headers.remove(RANGE);
 
         let mut head_status: Option<reqwest::StatusCode> = None;
         let config_arc = config.clone();
@@ -706,6 +716,7 @@ impl HTTPDownloader {
     async fn download_chunk_dynamic(
         &self,
         task: &DownloadTask,
+        work_path: &str,
         start: i64,
         end_pos: Arc<AtomicI64>,
         progress: Arc<AtomicI64>,
@@ -754,16 +765,22 @@ impl HTTPDownloader {
         }
 
         let last_read = Arc::new(RwLock::new(Instant::now()));
+        let throttling = Arc::new(AtomicBool::new(false));
         let (stall_tx, mut stall_rx) = mpsc::channel::<()>(1);
         let watcher_done = Arc::new(AtomicBool::new(false));
         let last_read_clone = last_read.clone();
         let watcher_done_clone = watcher_done.clone();
+        let throttling_watcher = throttling.clone();
         let watcher = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(5));
             loop {
                 interval.tick().await;
                 if watcher_done_clone.load(Ordering::Relaxed) {
                     break;
+                }
+                // 主动限速等待期间不算网络 stall
+                if throttling_watcher.load(Ordering::Relaxed) {
+                    continue;
                 }
                 let elapsed = {
                     let lr = last_read_clone.read().await;
@@ -776,7 +793,7 @@ impl HTTPDownloader {
             }
         });
 
-        let mut writer = match open_download_file_rw(&task.save_path).await {
+        let mut writer = match open_download_file_rw(work_path).await {
             Ok(w) => w,
             Err(e) => {
                 stop_watcher(&watcher_done, &watcher);
@@ -792,6 +809,8 @@ impl HTTPDownloader {
         const BATCH_UPDATE_THRESHOLD: i64 = 512 * 1024;
         let mut local_downloaded = 0i64;
         let mut current_pos = start;
+        let mut flush_tick = tokio::time::interval(Duration::from_millis(200));
+        flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         let mut stream = response.bytes_stream();
 
@@ -809,6 +828,10 @@ impl HTTPDownloader {
                     flush_pending(&downloaded_size, &self.monitor, &mut local_downloaded).await;
                     progress.store(current_pos, Ordering::Relaxed);
                     return Err("connection stalled".into());
+                }
+                _ = flush_tick.tick() => {
+                    // 定时上报少量已下载数据，避免慢速下载长时间显示 0 进度
+                    flush_pending(&downloaded_size, &self.monitor, &mut local_downloaded).await;
                 }
                 item = stream.next() => {
                     let bytes = match item {
@@ -830,14 +853,21 @@ impl HTTPDownloader {
                     let dynamic_end = end_pos.load(Ordering::Relaxed);
                     let bytes_len = bytes.len() as i64;
 
-                    tokio::select! {
-                        _ = token.cancelled() => {
-                            stop_watcher(&watcher_done, &watcher);
-                            flush_pending(&downloaded_size, &self.monitor, &mut local_downloaded).await;
-                            progress.store(current_pos, Ordering::Relaxed);
-                            return Err("cancelled".into());
-                        }
-                        _ = limiter.throttle(&config, bytes_len as u64) => {}
+                    throttling.store(true, Ordering::Relaxed);
+                    let throttle_res = tokio::select! {
+                        _ = token.cancelled() => Err("cancelled"),
+                        _ = limiter.throttle(&config, bytes_len as u64) => Ok(()),
+                    };
+                    throttling.store(false, Ordering::Relaxed);
+                    if let Err(e) = throttle_res {
+                        stop_watcher(&watcher_done, &watcher);
+                        flush_pending(&downloaded_size, &self.monitor, &mut local_downloaded).await;
+                        progress.store(current_pos, Ordering::Relaxed);
+                        return Err(e.into());
+                    }
+                    {
+                        let mut lr = last_read.write().await;
+                        *lr = Instant::now();
                     }
 
                     if current_pos + bytes_len > dynamic_end + 1 {
@@ -912,16 +942,21 @@ impl HTTPDownloader {
         }
 
         let last_read = Arc::new(RwLock::new(Instant::now()));
+        let throttling = Arc::new(AtomicBool::new(false));
         let (stall_tx, mut stall_rx) = mpsc::channel::<()>(1);
         let watcher_done = Arc::new(AtomicBool::new(false));
         let last_read_clone = last_read.clone();
         let watcher_done_clone = watcher_done.clone();
+        let throttling_watcher = throttling.clone();
         let watcher = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(5));
             loop {
                 interval.tick().await;
                 if watcher_done_clone.load(Ordering::Relaxed) {
                     break;
+                }
+                if throttling_watcher.load(Ordering::Relaxed) {
+                    continue;
                 }
                 let elapsed = {
                     let lr = last_read_clone.read().await;
@@ -963,12 +998,19 @@ impl HTTPDownloader {
                         *lr = Instant::now();
                     }
 
-                    tokio::select! {
-                        _ = token.cancelled() => {
-                            stop_watcher(&watcher_done, &watcher);
-                            return Err("cancelled".into());
-                        }
-                        _ = limiter.throttle(&config, bytes.len() as u64) => {}
+                    throttling.store(true, Ordering::Relaxed);
+                    let throttle_res = tokio::select! {
+                        _ = token.cancelled() => Err("cancelled"),
+                        _ = limiter.throttle(&config, bytes.len() as u64) => Ok(()),
+                    };
+                    throttling.store(false, Ordering::Relaxed);
+                    if let Err(e) = throttle_res {
+                        stop_watcher(&watcher_done, &watcher);
+                        return Err(e.into());
+                    }
+                    {
+                        let mut lr = last_read.write().await;
+                        *lr = Instant::now();
                     }
 
                     let bytes_len = bytes.len() as i64;
@@ -1004,6 +1046,7 @@ impl HTTPDownloader {
         &self,
         join_set: &mut tokio::task::JoinSet<(Arc<ChunkWorker>, Result<(), Box<dyn std::error::Error + Send + Sync>>)>,
         task: &DownloadTask,
+        work_path: &str,
         worker: &Arc<ChunkWorker>,
         downloaded_size: Arc<RwLock<i64>>,
         token: CancellationToken,
@@ -1011,6 +1054,7 @@ impl HTTPDownloader {
     ) {
         let self_clone = self.clone_downloader();
         let task_clone = task.clone();
+        let work_path = work_path.to_string();
         let start = worker.start_pos;
         let end_pos = worker.end_pos.clone();
         let progress = worker.progress.clone();
@@ -1020,6 +1064,7 @@ impl HTTPDownloader {
             let result = self_clone
                 .download_chunk_dynamic(
                     &task_clone,
+                    &work_path,
                     start,
                     end_pos,
                     progress,
@@ -1101,39 +1146,64 @@ impl Downloader for HTTPDownloader {
         let supports_range = self.check_range_support(task, &headers, &client, &token).await?;
         if !supports_range {
             eprintln!("Server does not support Range for {}, falling back to single connection download", task.url);
-            return self
+            let before = self.monitor.total_bytes_snapshot();
+            let result = self
                 .download_single_stream(task, file_size, headers, client, token, Arc::new(RateLimiter::new()), overwrite_policy)
                 .await;
+            if result.is_err() {
+                // 单流本次尝试失败后重试会重新下载全部数据，回滚本次已统计字节避免 total_bytes 超出总大小
+                let after = self.monitor.total_bytes_snapshot();
+                self.monitor.subtract_bytes(after - before);
+            }
+            return result;
         }
 
         let resume_state = { config.read().await.resume_state.clone() };
-        let existing_ranges: Vec<(i64, i64)> = {
-            let rs = resume_state.lock().unwrap();
+        let active_staging = { config.read().await.active_staging.clone() };
+        let mut existing_ranges: Vec<(i64, i64)> = {
+            let rs = resume_state.lock().unwrap_or_else(|e| e.into_inner());
             rs.get(&task.save_path).cloned().unwrap_or_default()
         };
-        let file_exists = tokio::fs::metadata(&task.save_path).await.is_ok();
-        let existing_ranges = if file_exists { merge_ranges(existing_ranges) } else { Vec::new() };
-
-        if existing_ranges.is_empty() {
-            let _ = create_download_file(&task.save_path, Some(file_size)).await?;
+        // 复用暂停/失败时保留的随机 staging 临时文件（断点续传/重试）
+        let prev_staging = {
+            let map = active_staging.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(&task.save_path).cloned()
+        };
+        let staged = if let Some(prev) = prev_staging.filter(|p| p.exists()) {
+            if existing_ranges.is_empty() {
+                let _ = std::fs::remove_file(&prev);
+                StagedFile::create(&task.save_path, Some(file_size), overwrite_policy).await?
+            } else {
+                existing_ranges = merge_ranges(existing_ranges);
+                StagedFile::from_existing(prev, &task.save_path)?
+            }
         } else {
-            // 断点续传：保留已有文件内容，不截断（仍拒绝符号链接）
-            let _ = open_download_file_rw(&task.save_path).await?;
-        }
+            existing_ranges.clear();
+            StagedFile::create(&task.save_path, Some(file_size), overwrite_policy).await?
+        };
 
         let chunk_size = i64::try_from(chunk_size_mb.saturating_mul(1024 * 1024)).unwrap_or(i64::MAX);
         let chunks = Self::create_chunks_for_gaps(file_size, chunk_size, thread_count, &existing_ranges);
         if chunks.len() > MAX_CHUNKS {
+            if let Ok(mut map) = active_staging.lock() {
+                map.remove(&task.save_path);
+            }
             return Err(format!("Too many chunks ({}), refusing to allocate", chunks.len()).into());
         }
 
         if chunks.is_empty() {
+            // 全部区间已完成（例如 0 字节或续传已覆盖全部数据）：直接原子提交
             if let Ok(mut rs) = resume_state.lock() {
                 rs.remove(&task.save_path);
             }
+            if let Ok(mut map) = active_staging.lock() {
+                map.remove(&task.save_path);
+            }
+            staged.commit(overwrite_policy).await?;
             return Ok(());
         }
 
+        let work_path = staged.temp_path().to_string_lossy().to_string();
         let limiter = Arc::new(RateLimiter::new());
         let downloaded_size = Arc::new(RwLock::new(0i64));
         let mut all_workers: Vec<Arc<ChunkWorker>> = Vec::new();
@@ -1142,7 +1212,7 @@ impl Downloader for HTTPDownloader {
         for chunk in chunks {
             let worker = Arc::new(ChunkWorker::new(chunk.start_offset, chunk.end_offset));
             all_workers.push(worker.clone());
-            self.spawn_chunk_task(&mut join_set, task, &worker, downloaded_size.clone(), token.clone(), limiter.clone());
+            self.spawn_chunk_task(&mut join_set, task, &work_path, &worker, downloaded_size.clone(), token.clone(), limiter.clone());
         }
         let mut active_count = all_workers.len();
 
@@ -1190,7 +1260,7 @@ impl Downloader for HTTPDownloader {
 
                                             let new_worker = Arc::new(ChunkWorker::new(mid + 1, current_end));
                                             all_workers.push(new_worker.clone());
-                                            self.spawn_chunk_task(&mut join_set, task, &new_worker, downloaded_size.clone(), token.clone(), limiter.clone());
+                                            self.spawn_chunk_task(&mut join_set, task, &work_path, &new_worker, downloaded_size.clone(), token.clone(), limiter.clone());
                                             active_count += 1;
 
                                             eprintln!("Dynamic split: [{} - {}] split to [{} - {}], active connections: {}",
@@ -1229,6 +1299,11 @@ impl Downloader for HTTPDownloader {
             if let Ok(mut rs) = resume_state.lock() {
                 rs.insert(task.save_path.clone(), merged);
             }
+            // 保留随机 staging 临时文件与路径映射，供 pause/resume 或 retry 继续使用
+            let kept = staged.persist();
+            if let Ok(mut map) = active_staging.lock() {
+                map.insert(task.save_path.clone(), kept);
+            }
 
             if cancelled {
                 return Err("cancelled".into());
@@ -1242,12 +1317,20 @@ impl Downloader for HTTPDownloader {
             if let Ok(mut rs) = resume_state.lock() {
                 rs.insert(task.save_path.clone(), merged);
             }
+            let kept = staged.persist();
+            if let Ok(mut map) = active_staging.lock() {
+                map.insert(task.save_path.clone(), kept);
+            }
             return Err(format!("download incomplete: {}/{} bytes", covered, file_size).into());
         }
 
         if let Ok(mut rs) = resume_state.lock() {
             rs.remove(&task.save_path);
         }
+        if let Ok(mut map) = active_staging.lock() {
+            map.remove(&task.save_path);
+        }
+        staged.commit(overwrite_policy).await?;
 
         Ok(())
     }
@@ -1303,6 +1386,14 @@ mod tests {
         // 公网 IP 字面量在封禁模式下仍可解析（validate_host 已在请求前拦截私网字面量）
         let public_ip = resolve_with_policy("93.184.216.34".to_string(), true).await;
         assert!(public_ip.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_proxy_with_block_private_is_rejected() {
+        let err = get_client_with_policy(Some("http://127.0.0.1:8080"), true).await;
+        assert!(err.is_err(), "block_private 与代理组合应被拒绝以避免绕过 DNS rebinding 防护");
+        let ok = get_client_with_policy(Some("http://127.0.0.1:8080"), false).await;
+        assert!(ok.is_ok());
     }
 
     #[test]

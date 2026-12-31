@@ -31,32 +31,42 @@ use super::sftp_downloader::SFTPDownloader;
 pub async fn get_downloader(
     config: Arc<RwLock<DownloadConfig>>,
 ) -> Box<dyn Downloader> {
-    let url = {
+    let first_task = {
         let cfg = config.read().await;
-        cfg.tasks.first()
-           .map(|t| t.url.clone())
-           .unwrap_or_default()
+        cfg.tasks.first().cloned()
     };
+    match first_task {
+        Some(task) => get_downloader_for_task(config, &task).await,
+        None => Box::new(HTTPDownloader::new(config).await),
+    }
+}
 
+/// 按具体任务路由下载器（混合协议批次必须按任务选择，而不是固定取 tasks[0]）
+pub async fn get_downloader_for_task(
+    config: Arc<RwLock<DownloadConfig>>,
+    task: &DownloadTask,
+) -> Box<dyn Downloader> {
+    let url = task.url.clone();
     let scheme = detect_scheme(&url);
 
     match scheme {
         Protocol::Http => {
             #[cfg(feature = "http3")]
             {
-                let probe_task = {
-                    let cfg = config.read().await;
-                    cfg.tasks.first().cloned()
-                };
-                if let Some(ref probe_task) = probe_task {
-                    // 仅对 https:// 探测 HTTP/3，避免明文 HTTP 误入 QUIC/TLS 流程
-                    let is_https = url::Url::parse(&url)
-                        .map(|u| u.scheme() == "https")
-                        .unwrap_or(false);
-                    if is_https && probe_h3_support(&url, &config, probe_task).await {
-                        eprintln!("Server supports HTTP/3, using QUIC download");
-                        return Box::new(HTTP3Downloader::new(config).await) as Box<dyn Downloader>;
-                    }
+                // 仅对 https:// 且未配置代理时探测 HTTP/3（QUIC 不走 HTTP 代理，避免绕过代理）
+                let proxy_configured = config
+                    .read()
+                    .await
+                    .proxy_url
+                    .as_deref()
+                    .map(|p| !p.trim().is_empty())
+                    .unwrap_or(false);
+                let is_https = url::Url::parse(&url)
+                    .map(|u| u.scheme() == "https")
+                    .unwrap_or(false);
+                if !proxy_configured && is_https && probe_h3_support(&url, &config, task).await {
+                    eprintln!("Server supports HTTP/3, using QUIC download");
+                    return Box::new(HTTP3Downloader::new(config).await) as Box<dyn Downloader>;
                 }
             }
             Box::new(HTTPDownloader::new(config).await) as Box<dyn Downloader>
@@ -90,10 +100,12 @@ async fn probe_h3_support(url: &str, config: &Arc<RwLock<DownloadConfig>>, probe
         Err(_) => return false,
     };
 
-    let headers = match super::http_downloader::build_request_headers(config, probe_task, None).await {
+    let mut headers = match super::http_downloader::build_request_headers(config, probe_task, None).await {
         Ok(h) => h,
         Err(_) => return false,
     };
+    // HEAD 探测不应携带用户 Range
+    headers.remove(reqwest::header::RANGE);
 
     let probe_token = tokio_util::sync::CancellationToken::new();
     match tokio::time::timeout(
@@ -139,18 +151,19 @@ pub enum Protocol {
 /// File extensions take precedence over HTTP scheme so that
 /// `.metalink`/`.meta4`/`.torrent` URLs are routed to the correct handler
 /// even when served over HTTP(S).
-fn detect_scheme(url: &str) -> Protocol {
+pub(crate) fn detect_scheme(url: &str) -> Protocol {
     let lower = url.to_lowercase();
     // Strip query string before checking file extensions
     let path = lower.split('?').next().unwrap_or(&lower);
-    if path.ends_with(".metalink") || path.ends_with(".meta4") {
-        return Protocol::Metalink;
-    }
-    if path.ends_with(".torrent") {
-        return Protocol::BitTorrent;
-    }
-    // Scheme-based checks
+    // Scheme-based checks first
     if lower.starts_with("http://") || lower.starts_with("https://") {
+        // 仅 HTTP(S) 使用后缀优先路由；FTP/SFTP 等协议不因文件名后缀被误伤
+        if path.ends_with(".metalink") || path.ends_with(".meta4") {
+            return Protocol::Metalink;
+        }
+        if path.ends_with(".torrent") {
+            return Protocol::BitTorrent;
+        }
         Protocol::Http
     } else if lower.starts_with("ftp://") || lower.starts_with("ftps://") {
         Protocol::Ftp
@@ -266,5 +279,38 @@ mod tests {
     #[test]
     fn test_detect_ipfs() {
         assert_eq!(detect_scheme("ipfs://QmHash"), Protocol::Unknown);
+    }
+
+    #[test]
+    fn test_suffix_routing_only_applies_to_http() {
+        assert_eq!(detect_scheme("ftp://host.example/file.torrent"), Protocol::Ftp);
+        assert_eq!(detect_scheme("ftps://host.example/a.meta4"), Protocol::Ftp);
+        assert_eq!(detect_scheme("sftp://user@host/path/a.meta4"), Protocol::Sftp);
+        assert_eq!(detect_scheme("sftp://user@host/file.torrent"), Protocol::Sftp);
+    }
+
+    #[tokio::test]
+    async fn test_get_downloader_for_task_routes_per_task() {
+        use super::super::downloader::{DownloadConfig, DownloadTask};
+        let task = |url: &str, id: &str| DownloadTask {
+            url: url.to_string(),
+            save_path: format!("/tmp/tld_route_{}.bin", id),
+            show_name: id.to_string(),
+            id: id.to_string(),
+            headers: std::collections::HashMap::new(),
+        };
+        let tasks = vec![
+            task("http://example.invalid/archive.meta4", "1"),
+            task("http://example.invalid/file.bin", "2"),
+            task("ftp://example.invalid/file.bin", "3"),
+            task("sftp://user@example.invalid/file.bin", "4"),
+        ];
+        let config = Arc::new(RwLock::new(DownloadConfig::new(
+            tasks.clone(), 1, 1, None, false, None, None, "ua".to_string(), std::collections::HashMap::new(),
+        )));
+        assert_eq!(get_downloader_for_task(config.clone(), &tasks[0]).await.get_type(), "Metalink");
+        assert_eq!(get_downloader_for_task(config.clone(), &tasks[1]).await.get_type(), "http");
+        assert_eq!(get_downloader_for_task(config.clone(), &tasks[2]).await.get_type(), "FTP");
+        assert_eq!(get_downloader_for_task(config.clone(), &tasks[3]).await.get_type(), "SFTP");
     }
 }

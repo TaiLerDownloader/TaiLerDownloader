@@ -209,7 +209,31 @@ pub async fn open_download_file_rw(
     Ok(File::from_std(file))
 }
 
-/// 临时文件路径：同目录下的隐藏文件，保证 rename 原子性（同文件系统）。
+/// 生成不可预测的随机令牌（结合操作系统随机种子的 RandomState、时间、PID 与递增计数）
+fn random_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let pid = std::process::id() as u64;
+    let mut out = String::with_capacity(32);
+    for round in 0..2u64 {
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u64(pid);
+        hasher.write_u64(nanos);
+        hasher.write_u64(counter);
+        hasher.write_u64(round);
+        out.push_str(&format!("{:016x}", hasher.finish()));
+    }
+    out
+}
+
+/// 生成随机 staging 临时文件候选路径（同目录隐藏文件，保证同文件系统 rename 原子性）。
+/// 注意：路径仅作候选，实际创建必须使用 O_EXCL（create_new）防碰撞/抢占。
 pub fn staging_path(save_path: &str) -> Result<PathBuf, String> {
     validate_save_path(save_path)?;
     let path = Path::new(save_path);
@@ -220,12 +244,37 @@ pub fn staging_path(save_path: &str) -> Result<PathBuf, String> {
     if file_name == "." || file_name == ".." {
         return Err(format!("Invalid save path: illegal file name: {}", save_path));
     }
-    let temp_name = format!(".{}.tldpart", file_name);
+    let temp_name = format!(".{}.{}.tldpart", file_name, random_token());
     let temp_path = path.with_file_name(temp_name);
     if temp_path.to_string_lossy().len() > MAX_SAVE_PATH_LEN {
         return Err("Invalid save path: staging path too long".to_string());
     }
     Ok(temp_path)
+}
+
+/// 以 O_EXCL（create_new）方式创建权限 0600 的 staging 文件；文件已存在则返回 AlreadyExists。
+fn open_exclusive_staging(path: &Path) -> Result<SyncFile, std::io::Error> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        opts.mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(file)
 }
 
 fn create_staging_file_sync_inner(
@@ -236,15 +285,22 @@ fn create_staging_file_sync_inner(
     let final_path = Path::new(save_path);
     reject_unsafe_target(final_path)?;
     ensure_parent_dir_secure(final_path)?;
-    let temp_path = staging_path(save_path)?;
-    // 清理残留临时文件（remove_file 只会删除链接本身，不会跟随符号链接）
-    match std::fs::remove_file(&temp_path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("Failed to clean stale staging file {}: {}", temp_path.display(), e)),
+    // 随机路径 + O_EXCL，最多重试 16 次极小概率碰撞
+    for _ in 0..16 {
+        let temp_path = staging_path(save_path)?;
+        match open_exclusive_staging(&temp_path) {
+            Ok(file) => return Ok((file, temp_path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Failed to create staging file {}: {}",
+                    temp_path.display(),
+                    e
+                ))
+            }
+        }
     }
-    let file = open_sync_secure(&temp_path, true, true, true)?;
-    Ok((file, temp_path))
+    Err("Failed to allocate unique staging file after retries".to_string())
 }
 
 /// 原子提交临时文件到最终路径（同目录 rename），并确保数据落盘。
@@ -279,8 +335,8 @@ pub fn commit_staging_file_sync(
     }
 }
 
-/// 异步临时文件句柄：写入过程中写入同目录 `.name.tldpart`，成功提交时原子 rename；
-/// 未提交即 drop 时自动删除临时文件。
+/// 异步临时文件句柄：写入同目录随机临时文件（O_EXCL 创建），成功提交时原子 rename；
+/// 未提交且未 persist 时 drop 自动删除临时文件。
 pub struct StagedFile {
     file: Option<File>,
     temp_path: PathBuf,
@@ -305,8 +361,35 @@ impl StagedFile {
         })
     }
 
+    /// 接管已存在（暂停/失败残留）的 staging 临时文件，用于断点续传/重试
+    pub fn from_existing(temp_path: PathBuf, save_path: &str) -> Result<Self, String> {
+        validate_save_path(save_path)?;
+        let meta = std::fs::symlink_metadata(&temp_path)
+            .map_err(|e| format!("Staging file missing: {}", e))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("Invalid staging file type".to_string());
+        }
+        Ok(StagedFile {
+            file: None,
+            temp_path,
+            final_path: save_path.to_string(),
+            committed: false,
+        })
+    }
+
     pub fn file_mut(&mut self) -> &mut File {
         self.file.as_mut().expect("staged file already committed")
+    }
+
+    pub fn temp_path(&self) -> &Path {
+        &self.temp_path
+    }
+
+    /// 保留临时文件（用于暂停/失败后的断点续传），返回其路径
+    pub fn persist(mut self) -> PathBuf {
+        self.file.take();
+        self.committed = true;
+        self.temp_path.clone()
     }
 
     pub async fn commit(mut self, policy: OverwritePolicy) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -356,6 +439,10 @@ impl StagedSyncFile {
 
     pub fn file_mut(&mut self) -> &mut SyncFile {
         self.file.as_mut().expect("staged file already committed")
+    }
+
+    pub fn temp_path(&self) -> &Path {
+        &self.temp_path
     }
 
     pub fn commit(mut self, policy: OverwritePolicy) -> Result<(), String> {
@@ -496,12 +583,14 @@ mod tests {
         // 首次下载：写入临时文件后原子提交，目录 0700、文件 0600
         let mut staged = StagedFile::create(&target_str, Some(5), OverwritePolicy::Overwrite).await.unwrap();
         staged.file_mut().write_all(b"hello").await.unwrap();
-        // 提交前目标文件不存在，仅有同目录临时文件
+        // 提交前目标文件不存在，仅有同目录随机临时文件（O_EXCL 创建）
         assert!(!target.exists());
-        assert!(staging_path(&target_str).unwrap().exists());
+        let staged_temp = staged.temp_path().to_path_buf();
+        assert!(staged_temp.exists());
+        assert!(staged_temp.file_name().unwrap().to_string_lossy().ends_with(".tldpart"));
         staged.commit(OverwritePolicy::Overwrite).await.unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"hello");
-        assert!(!staging_path(&target_str).unwrap().exists());
+        assert!(!staged_temp.exists());
         let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "下载文件权限应为 0600，实际 {:o}", mode);
         let dir_mode = std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
@@ -521,12 +610,14 @@ mod tests {
         // 未提交的临时文件在 drop 时清理
         let other = dir.join("partial.bin");
         let other_str = other.to_string_lossy().to_string();
+        let other_temp;
         {
             let mut staged3 = StagedFile::create(&other_str, Some(10), OverwritePolicy::Overwrite).await.unwrap();
             staged3.file_mut().write_all(b"part").await.unwrap();
-            assert!(staging_path(&other_str).unwrap().exists());
+            other_temp = staged3.temp_path().to_path_buf();
+            assert!(other_temp.exists());
         }
-        assert!(!staging_path(&other_str).unwrap().exists(), "未提交的临时文件应被清理");
+        assert!(!other_temp.exists(), "未提交的临时文件应被清理");
         assert!(!other.exists());
 
         // 同步 staging 与提交
@@ -541,6 +632,31 @@ mod tests {
         assert_eq!(std::fs::read(&sync_target).unwrap(), b"sync");
         assert!(StagedSyncFile::create(&sync_str, Some(4), OverwritePolicy::FailIfExists).is_err());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_staging_paths_random_and_exclusive_reopen_resume() {
+        use tokio::io::AsyncWriteExt;
+        let dir = unique_temp_dir("exclusive");
+        let target = dir.join("rand.bin");
+        let target_str = target.to_string_lossy().to_string();
+        let p1 = staging_path(&target_str).unwrap();
+        let p2 = staging_path(&target_str).unwrap();
+        assert_ne!(p1, p2, "staging 路径应随机不可预测");
+        assert!(p1.file_name().unwrap().to_string_lossy().ends_with(".tldpart"));
+
+        let mut staged = StagedFile::create(&target_str, Some(4), OverwritePolicy::Overwrite).await.unwrap();
+        let temp = staged.temp_path().to_path_buf();
+        // O_EXCL：同名文件已存在时独占创建必须失败
+        assert!(open_exclusive_staging(&temp).is_err());
+        staged.file_mut().write_all(b"data").await.unwrap();
+        let kept = staged.persist();
+        assert!(kept.exists(), "persist 后临时文件应保留供续传/重试");
+        let resumed = StagedFile::from_existing(kept.clone(), &target_str).unwrap();
+        resumed.commit(OverwritePolicy::Overwrite).await.unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"data");
+        assert!(!kept.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

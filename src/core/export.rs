@@ -127,56 +127,152 @@ pub(crate) fn handle_state(id: i32) -> &'static str {
     }
 }
 
+const FFI_STRING_HEADER_SIZE: usize = 24; // [magic:u64][pad:u32+reserved:u32][len:u64] immediately before payload
+const MAX_QUARANTINE_STRINGS: usize = 4096;
+
 struct FfiStringRegistry {
-    tracked: HashSet<usize>,
+    /// payload 指针 -> 分配时随机 magic（代际标签）
+    tracked: HashMap<usize, u64>,
     order: VecDeque<usize>,
+    /// 刚释放地址的隔离区，避免分配器立刻复用同一地址导致旧指针误释放新对象
+    quarantine: VecDeque<usize>,
+    quarantine_set: HashSet<usize>,
+    magic_counter: u64,
+    magic_seed: u64,
 }
 
 static FFI_STRINGS: once_cell::sync::Lazy<Mutex<FfiStringRegistry>> =
     once_cell::sync::Lazy::new(|| {
+        let seed = random_u64();
         Mutex::new(FfiStringRegistry {
-            tracked: HashSet::new(),
+            tracked: HashMap::new(),
             order: VecDeque::new(),
+            quarantine: VecDeque::new(),
+            quarantine_set: HashSet::new(),
+            magic_counter: 0,
+            magic_seed: seed | 1,
         })
     });
 
-fn register_ffi_string(ptr: *mut std::ffi::c_char) {
-    let mut reg = lock_or_recover(&FFI_STRINGS);
-    let addr = ptr as usize;
-    if reg.tracked.insert(addr) {
-        reg.order.push_back(addr);
-    }
-    // 超出上限时放弃追踪最旧指针（宁可少量泄漏，也不误释放未知指针）
-    while reg.order.len() > MAX_TRACKED_FFI_STRINGS {
-        if let Some(old) = reg.order.pop_front() {
-            reg.tracked.remove(&old);
-        }
-    }
+fn random_u64() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    h.write_u64(nanos);
+    h.write_u64(std::process::id() as u64);
+    h.write_usize(&h as *const _ as usize);
+    h.finish()
 }
 
-/// 仅当指针由本库分配且尚未释放时返回 true；否则视为野指针/重复释放
-fn take_ffi_string(ptr: *mut std::ffi::c_char) -> bool {
-    let mut reg = lock_or_recover(&FFI_STRINGS);
-    let addr = ptr as usize;
-    if reg.tracked.remove(&addr) {
-        // order 中残留项在下次清理或查找时无影响，允许惰性清理
-        if reg.order.len() > MAX_TRACKED_FFI_STRINGS * 2 {
-            let FfiStringRegistry { tracked, order } = &mut *reg;
-            order.retain(|a| tracked.contains(a));
-        }
-        true
-    } else {
-        false
-    }
+fn next_ffi_magic(reg: &mut FfiStringRegistry) -> u64 {
+    reg.magic_counter = reg.magic_counter.wrapping_add(1);
+    let mix = reg.magic_counter.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let magic = reg.magic_seed ^ mix.rotate_left(17);
+    if magic == 0 { 1 } else { magic }
 }
 
-/// 分配一个经追踪的 C 字符串，供宿主通过 free_string 释放
+/// 分配带随机 magic 头与随机前缀偏移的 C 字符串，并登记指针所有权。
+/// 返回的 payload 指针包含 NUL 结尾；调用方只能通过 free_string 释放。
 fn into_tracked_c_string(value: String) -> *mut std::ffi::c_char {
-    let c_string = std::ffi::CString::new(value)
-        .unwrap_or_else(|_| std::ffi::CString::new("{}").expect("static string has no NUL"));
-    let ptr = c_string.into_raw();
-    register_ffi_string(ptr);
+    let mut value = value;
+    if let Some(pos) = value.find('\0') {
+        value.truncate(pos);
+    }
+    let bytes = value.into_bytes();
+    let len = bytes.len();
+    for attempt in 0..64usize {
+        let base_rand = random_u64() as usize;
+        let pad = (base_rand.wrapping_add(attempt * 13)) % 256;
+        let total = pad + FFI_STRING_HEADER_SIZE + len + 1;
+        let mut alloc = vec![0u8; total].into_boxed_slice();
+        let base = alloc.as_mut_ptr();
+        let payload_ptr = unsafe { base.add(pad + FFI_STRING_HEADER_SIZE) };
+        let addr = payload_ptr as usize;
+        let mut reg = lock_or_recover(&FFI_STRINGS);
+        if reg.tracked.contains_key(&addr) || reg.quarantine_set.contains(&addr) {
+            continue;
+        }
+        let magic = next_ffi_magic(&mut reg);
+        unsafe {
+            let header = base.add(pad);
+            std::ptr::write_unaligned(header as *mut u64, magic);
+            std::ptr::write_unaligned(header.add(8) as *mut u32, pad as u32);
+            std::ptr::write_unaligned(header.add(12) as *mut u32, 0u32);
+            std::ptr::write_unaligned(header.add(16) as *mut u64, len as u64);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), payload_ptr, len);
+            *payload_ptr.add(len) = 0;
+        }
+        // 防止 alloc 被 drop：转换为裸指针释放权
+        let raw = Box::into_raw(alloc) as *mut u8;
+        debug_assert_eq!(raw as usize, base as usize);
+        reg.tracked.insert(addr, magic);
+        reg.order.push_back(addr);
+        while reg.order.len() > MAX_TRACKED_FFI_STRINGS {
+            if let Some(old) = reg.order.pop_front() {
+                reg.tracked.remove(&old);
+            }
+        }
+        return payload_ptr as *mut std::ffi::c_char;
+    }
+    // 极端情况下（几乎不可能）回退到普通 CString 并登记随机 magic 头不可用：直接返回空串指针
+    let empty = std::ffi::CString::new("{}").expect("static string has no NUL");
+    let ptr = empty.into_raw();
+    let mut reg = lock_or_recover(&FFI_STRINGS);
+    let magic = next_ffi_magic(&mut reg);
+    // 该回退指针没有 magic 头，不登记 tracked，仅保证不崩溃
+    let _ = magic;
     ptr
+}
+
+/// 校验指针所有权与随机 magic 后释放；重复释放/野指针/地址复用均被拦截。
+fn free_tracked_ffi_string(ptr: *mut std::ffi::c_char) -> bool {
+    let addr = ptr as usize;
+    let expected_magic = {
+        let reg = lock_or_recover(&FFI_STRINGS);
+        match reg.tracked.get(&addr) {
+            Some(m) => *m,
+            None => return false,
+        }
+    };
+    // tracked 只包含本库分配的地址，读取其紧邻 payload 之前的头部是安全的
+    let header = unsafe { (ptr as *const u8).sub(FFI_STRING_HEADER_SIZE) };
+    let magic = unsafe { std::ptr::read_unaligned(header as *const u64) };
+    if magic != expected_magic {
+        return false;
+    }
+    let pad = unsafe { std::ptr::read_unaligned(header.add(8) as *const u32) } as usize;
+    let len = unsafe { std::ptr::read_unaligned(header.add(16) as *const u64) } as usize;
+    if pad > (1 << 20) || len > (1 << 30) {
+        return false;
+    }
+    let base_addr = addr - FFI_STRING_HEADER_SIZE - pad;
+    let total = pad + FFI_STRING_HEADER_SIZE + len + 1;
+
+    {
+        let mut reg = lock_or_recover(&FFI_STRINGS);
+        reg.tracked.remove(&addr);
+        if reg.quarantine_set.len() >= MAX_QUARANTINE_STRINGS {
+            if let Some(old) = reg.quarantine.pop_front() {
+                reg.quarantine_set.remove(&old);
+            }
+        }
+        reg.quarantine.push_back(addr);
+        reg.quarantine_set.insert(addr);
+    }
+    unsafe {
+        let slice_ptr = std::ptr::slice_from_raw_parts_mut(base_addr as *mut u8, total);
+        drop(Box::from_raw(slice_ptr));
+    }
+    true
+}
+
+#[cfg(test)]
+fn is_ffi_string_tracked(ptr: *mut std::ffi::c_char) -> bool {
+    let reg = lock_or_recover(&FFI_STRINGS);
+    reg.tracked.contains_key(&(ptr as usize))
 }
 
 /// FFI 边界 panic 兜底：捕获 Rust panic，避免跨越 extern "C"/JNI 边界导致进程 abort。
@@ -698,11 +794,9 @@ fn free_string_impl(s: *mut std::ffi::c_char) {
     if s.is_null() {
         return;
     }
-    if take_ffi_string(s) {
-        unsafe { drop(std::ffi::CString::from_raw(s)) };
-    } else {
+    if !free_tracked_ffi_string(s) {
         // 野指针或重复释放：忽略而不是 UB，避免进程崩溃/堆损坏
-        eprintln!("[SECURITY] free_string ignored unknown or already-freed pointer {:p}", s);
+        eprintln!("[SECURITY] free_string ignored unknown, tampered, or already-freed pointer {:p}", s);
     }
 }
 
@@ -980,6 +1074,24 @@ mod tests {
         let foreign_back = unsafe { CString::from_raw(foreign) };
         assert_eq!(foreign_back.to_str().unwrap(), "foreign-pointer");
         assert_eq!(stop_download(id), 0);
+    }
+
+    #[test]
+    fn test_free_string_generation_and_quarantine_resist_address_reuse() {
+        let a = into_tracked_c_string("first-value".to_string());
+        assert!(is_ffi_string_tracked(a));
+        assert!(free_tracked_ffi_string(a));
+        let b = into_tracked_c_string("second-value".to_string());
+        assert_ne!(a, b, "随机偏移/隔离区应避免旧指针地址立即被复用");
+        assert!(is_ffi_string_tracked(b));
+        // 旧指针再次释放不得误释放新分配
+        assert!(!free_tracked_ffi_string(a));
+        assert!(is_ffi_string_tracked(b));
+        assert!(free_tracked_ffi_string(b));
+        // 不存在的指针被拒绝
+        let foreign = std::ffi::CString::new("foreign").unwrap().into_raw();
+        assert!(!free_tracked_ffi_string(foreign));
+        unsafe { drop(std::ffi::CString::from_raw(foreign)) };
     }
 
     #[test]

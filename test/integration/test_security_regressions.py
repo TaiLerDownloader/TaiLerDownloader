@@ -645,6 +645,13 @@ class TestConcurrencyAndBackpressure:
     def test_slow_callback_does_not_block_download_and_keeps_critical_events(
         self, tld_instance, base_url, tmp_download_dir, manifest
     ):
+        """慢回调不阻塞下载且关键生命周期事件完整。
+
+        说明：真正触发 4k+ 队列积压/背压丢弃的场景由 Rust 单测
+        `send_message::tests::test_slow_callback_backpressure_keeps_critical_events`
+        与 `test_blocking_callback_does_not_head_of_line_block_other_callbacks` 直接验证；
+        本集成用例验证真实 DLL 路径下慢宿主回调不会阻塞下载且关键事件不丢。
+        """
         events: list[str] = []
         lock = threading.Lock()
 
@@ -678,6 +685,173 @@ class TestConcurrencyAndBackpressure:
             lambda: "end" in events and "start" in events and "startOne" in events and "endOne" in events,
             20,
         ), f"关键事件缺失: {events}"
+        dl.stop_download(dl_id)
+
+
+@pytest.mark.integration
+class TestStagedWriteAndRuntimeLimits:
+    @staticmethod
+    def _staging_files(directory: Path) -> list[Path]:
+        return [p for p in directory.iterdir() if p.is_file() and p.name.endswith(".tldpart")]
+
+    def test_overwrite_failure_does_not_destroy_existing_file(self, tld_instance, base_url, tmp_download_dir):
+        """P1-2：默认覆盖必须走 staged 临时文件，失败/中断不截断旧文件且停止后清理临时文件。"""
+        dl = tld_instance._dl
+        target = tmp_download_dir / "keep_old.bin"
+        target.write_bytes(b"old-content-must-survive")
+        dl_id = dl.get_downloader(
+            urls=[f"{base_url}/large_10mb.bin"],
+            save_paths=[str(target)],
+            thread_count=2,
+        )
+        assert dl_id > 0
+        assert dl.set_speed_limit(dl_id, 200 * 1024)
+        assert dl.start_download_by_id(dl_id)
+        assert _wait_for(lambda: bool(self._staging_files(tmp_download_dir)), 5), "应创建 staging 临时文件"
+        time.sleep(0.4)
+        assert target.read_bytes() == b"old-content-must-survive", "下载过程中不得截断/破坏旧文件"
+        assert dl.stop_download(dl_id)
+        time.sleep(0.2)
+        assert target.read_bytes() == b"old-content-must-survive", "失败/取消后旧文件必须保持完整"
+        assert not self._staging_files(tmp_download_dir), "stop 后应清理 staging 临时文件"
+
+    def test_fail_if_exists_pause_resume_and_retry_compatible(
+        self, tld_instance, base_url, tmp_download_dir, manifest
+    ):
+        """P1-2：FailIfExists 首次创建 staging 后暂停恢复/重试不得误报 Target file already exists。"""
+        dl = tld_instance._dl
+        expected = str(manifest["medium_1mb.bin"]["md5"])
+        target = tmp_download_dir / "fail_exists_resume.bin"
+        errors: list[str] = []
+
+        def callback(event, msg):
+            if event.get("Type") == "err":
+                errors.append(str(msg.get("Error", "")))
+
+        dl_id = dl.get_downloader(
+            urls=[f"{base_url}/medium_1mb.bin"],
+            save_paths=[str(target)],
+            thread_count=2,
+            callback=callback,
+        )
+        assert dl_id > 0
+        assert dl.set_overwrite_policy(dl_id, "fail_if_exists")
+        assert dl.set_retry_config(dl_id, max_retries=0)
+        assert dl.set_speed_limit(dl_id, 300 * 1024)
+        assert dl.start_download_by_id(dl_id)
+        assert _wait_for(lambda: bool(self._staging_files(tmp_download_dir)), 5)
+        time.sleep(0.3)
+        assert dl.pause_download(dl_id)
+        assert not target.exists(), "暂停时最终目标不应出现"
+        assert dl.resume_download(dl_id)
+        assert _wait_for(
+            lambda: target.exists() and md5_file(target) == expected,
+            15,
+        ), f"FailIfExists 下暂停恢复应完成下载: errors={errors}"
+        assert not any("already exists" in e.lower() for e in errors), errors
+        dl.stop_download(dl_id)
+
+        # 重试场景：首次 GET 返回 500，重试成功后仍应完成且不报 already exists
+        retry_errors: list[str] = []
+
+        def retry_cb(event, msg):
+            if event.get("Type") == "err":
+                retry_errors.append(str(msg.get("Error", "")))
+
+        target2 = tmp_download_dir / "fail_exists_retry.bin"
+        expected_tiny = str(manifest["tiny_1kb.bin"]["md5"])
+        dl_id2 = dl.get_downloader(
+            urls=[f"{base_url}/flaky/tiny_1kb.bin"],
+            save_paths=[str(target2)],
+            thread_count=2,
+            callback=retry_cb,
+        )
+        assert dl_id2 > 0
+        assert dl.set_overwrite_policy(dl_id2, "fail_if_exists")
+        assert dl.set_retry_config(dl_id2, max_retries=2, retry_delay_ms=50, max_retry_delay_ms=200)
+        assert dl.start_download_by_id(dl_id2)
+        assert _wait_for(
+            lambda: target2.exists() and md5_file(target2) == expected_tiny,
+            15,
+        ), f"FailIfExists 下重试应成功: errors={retry_errors}"
+        assert not any("already exists" in e.lower() for e in retry_errors), retry_errors
+        dl.stop_download(dl_id2)
+
+    def test_runtime_speed_limit_change_takes_effect(self, tld_instance, base_url, tmp_download_dir, manifest):
+        """P2-6：运行中 set_speed_limit 1 -> 0 立即解除限速（旧实现会长时间卡住）。"""
+        dl = tld_instance._dl
+        target = tmp_download_dir / "speed_runtime.bin"
+        dl_id = dl.get_downloader(
+            urls=[f"{base_url}/medium_1mb.bin"],
+            save_paths=[str(target)],
+            thread_count=2,
+        )
+        assert dl_id > 0
+        assert dl.set_retry_config(dl_id, max_retries=0)
+        assert dl.set_speed_limit(dl_id, 1)
+        assert dl.start_download_by_id(dl_id)
+        time.sleep(0.8)
+        assert not target.exists(), "1 B/s 限速下不应很快完成"
+        assert dl.set_speed_limit(dl_id, 0)
+        expected = str(manifest["medium_1mb.bin"]["md5"])
+        assert _wait_for(
+            lambda: target.exists() and md5_file(target) == expected,
+            10,
+        ), "运行中解除限速后应迅速完成下载"
+        dl.stop_download(dl_id)
+
+    def test_slow_download_reports_nonzero_progress_updates(self, tld_instance, base_url, tmp_download_dir, manifest):
+        """P2-6：慢速下载期间进度事件应及时上报非零 Downloaded，而不是长时间显示 0。"""
+        dl = tld_instance._dl
+        target = tmp_download_dir / "slow_progress.bin"
+        updates: list[int] = []
+
+        def callback(event, msg):
+            if event.get("Type") == "update":
+                try:
+                    updates.append(int(msg.get("Downloaded", 0) or 0))
+                except (TypeError, ValueError):
+                    pass
+
+        dl_id = dl.get_downloader(
+            urls=[f"{base_url}/medium_1mb.bin"],
+            save_paths=[str(target)],
+            thread_count=2,
+            callback=callback,
+        )
+        assert dl_id > 0
+        assert dl.set_retry_config(dl_id, max_retries=0)
+        assert dl.set_speed_limit(dl_id, 150 * 1024)
+        assert dl.start_download_by_id(dl_id)
+        expected = str(manifest["medium_1mb.bin"]["md5"])
+        assert _wait_for(lambda: target.exists() and md5_file(target) == expected, 20)
+        dl.stop_download(dl_id)
+        assert updates, "慢速下载应产生 update 进度事件"
+        assert max(updates) > 0, f"慢速下载进度不应一直为 0: {updates[:10]}"
+
+    def test_resume_after_completion_does_not_duplicate_end(self, tld_instance, base_url, tmp_download_dir, manifest):
+        """P2-7：下载完成后再 resume_download 不应重复发送 end。"""
+        dl = tld_instance._dl
+        target = tmp_download_dir / "resume_finished.bin"
+        events: list[str] = []
+
+        def callback(event, msg):
+            events.append(event.get("Type", ""))
+
+        dl_id = dl.get_downloader(
+            urls=[f"{base_url}/tiny_1kb.bin"],
+            save_paths=[str(target)],
+            thread_count=2,
+            callback=callback,
+        )
+        assert dl_id > 0
+        assert dl.start_download_by_id(dl_id)
+        assert _wait_for(lambda: "end" in events and target.exists(), 10)
+        assert events.count("end") == 1
+        time.sleep(0.3)
+        dl.resume_download(dl_id)
+        time.sleep(0.8)
+        assert events.count("end") == 1, f"完成后 resume 不应重复发送 end: {events}"
         dl.stop_download(dl_id)
 
 

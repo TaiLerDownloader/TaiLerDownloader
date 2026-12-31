@@ -161,6 +161,7 @@ class _TestHTTPServer(ThreadingHTTPServer):
         self.request_log: list[dict[str, Any]] = []
         self.log_lock = threading.Lock()
         self.stop_event = threading.Event()
+        self.flaky_counts: dict[str, int] = {}
 
 
 class RangeRequestHandler(BaseHTTPRequestHandler):
@@ -397,6 +398,8 @@ class RangeRequestHandler(BaseHTTPRequestHandler):
         elif path.startswith("/no-range/"):
             ignore_range = True
             path = path[len("/no-range"):]
+        elif path.startswith("/flaky/"):
+            path = path[len("/flaky"):]
         elif path.startswith("/h3fake/"):
             path = path[len("/h3fake"):]
             extra_headers = {"Alt-Svc": 'h3=":443"; ma=86400'}
@@ -415,6 +418,23 @@ class RangeRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self._record_request()
         path = urlparse(self.path).path
+        if path.startswith("/flaky/"):
+            # 首次 GET 返回 500（用于重试测试），后续正常提供文件
+            with self.server.log_lock:
+                count = self.server.flaky_counts.get(path, 0) + 1
+                self.server.flaky_counts[path] = count
+            if count == 1:
+                self.send_response(500)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            path = path[len("/flaky"):]
+            filepath = self._resolve_path(path)
+            if filepath is None:
+                self.send_error(404, "File not found")
+                return
+            self._serve_file(filepath, head_only=False, ignore_range=False, extra_headers=None)
+            return
         if path in ("/empty", "/redirect-same", "/redirect-file", "/redirect-cross"):
             if path == "/empty":
                 self.send_response(200)

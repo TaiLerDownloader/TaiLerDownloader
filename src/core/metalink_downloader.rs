@@ -452,6 +452,112 @@ pub struct MetalinkDownloader {
     monitor: Arc<PerformanceMonitor>,
 }
 
+/// 最小 SHA-1 实现（Metalink 旧式校验和常见 `type="sha1"`，避免引入额外依赖）
+struct Sha1 {
+    h: [u32; 5],
+    len_bits: u64,
+    buf: [u8; 64],
+    buf_len: usize,
+}
+
+impl Sha1 {
+    fn new() -> Self {
+        Sha1 {
+            h: [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0],
+            len_bits: 0,
+            buf: [0u8; 64],
+            buf_len: 0,
+        }
+    }
+
+    fn process_block(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 80];
+        for (i, chunk) in block.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = self.h;
+        for (i, wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        self.h[0] = self.h[0].wrapping_add(a);
+        self.h[1] = self.h[1].wrapping_add(b);
+        self.h[2] = self.h[2].wrapping_add(c);
+        self.h[3] = self.h[3].wrapping_add(d);
+        self.h[4] = self.h[4].wrapping_add(e);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.len_bits = self.len_bits.wrapping_add((data.len() as u64) * 8);
+        if self.buf_len > 0 {
+            let need = 64 - self.buf_len;
+            let take = need.min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                self.process_block(&block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            self.process_block(&block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 20] {
+        let bits = self.len_bits;
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            for b in &mut self.buf[self.buf_len..64] {
+                *b = 0;
+            }
+            let block = self.buf;
+            self.process_block(&block);
+            self.buf = [0u8; 64];
+            self.buf_len = 0;
+        }
+        for b in &mut self.buf[self.buf_len..56] {
+            *b = 0;
+        }
+        self.buf[56..64].copy_from_slice(&bits.to_be_bytes());
+        let block = self.buf;
+        self.process_block(&block);
+        let mut out = [0u8; 20];
+        for (i, h) in self.h.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&h.to_be_bytes());
+        }
+        out
+    }
+}
+
 impl MetalinkDownloader {
     pub async fn new(config: Arc<RwLock<DownloadConfig>>) -> Self {
         let monitor = { config.read().await.monitor.clone() };
@@ -468,6 +574,7 @@ impl MetalinkDownloader {
     fn verify_hashes(
         hashes: &[ParsedHash],
         md5_hex: &str,
+        sha1_hex: &str,
         sha256_hex: &str,
         sha512_hex: &str,
     ) -> bool {
@@ -477,6 +584,7 @@ impl MetalinkDownloader {
             let expected = hash.value.trim().to_lowercase();
             let actual = match hash_type.as_str() {
                 "md5" => Some(md5_hex),
+                "sha-1" | "sha1" => Some(sha1_hex),
                 "sha-256" | "sha256" => Some(sha256_hex),
                 "sha-512" | "sha512" => Some(sha512_hex),
                 _ => None,
@@ -703,6 +811,7 @@ impl Downloader for MetalinkDownloader {
             let mut stream = response.bytes_stream();
             let mut downloaded: i64 = 0;
             let mut md5_ctx = md5::Context::new();
+            let mut sha1_ctx = Sha1::new();
             let mut sha256 = sha2::Sha256::new();
             let mut sha512 = sha2::Sha512::new();
             let mut stream_error: Option<String> = None;
@@ -736,6 +845,7 @@ impl Downloader for MetalinkDownloader {
                         }
                         downloaded += bytes.len() as i64;
                         md5_ctx.consume(&bytes);
+                        sha1_ctx.update(&bytes);
                         sha256.update(&bytes);
                         sha512.update(&bytes);
                         self.monitor.add_bytes(bytes.len() as i64).await;
@@ -763,9 +873,10 @@ impl Downloader for MetalinkDownloader {
 
             let md5_bytes: [u8; 16] = md5_ctx.finalize().into();
             let md5_hex = hex::encode(md5_bytes);
+            let sha1_hex = hex::encode(sha1_ctx.finalize());
             let sha256_hex = hex::encode(sha256.finalize());
             let sha512_hex = hex::encode(sha512.finalize());
-            if !Self::verify_hashes(&file_entry.hashes, &md5_hex, &sha256_hex, &sha512_hex) {
+            if !Self::verify_hashes(&file_entry.hashes, &md5_hex, &sha1_hex, &sha256_hex, &sha512_hex) {
                 last_error = Some(format!("Metalink hash mismatch for mirror {}", mirror_url));
                 eprintln!("{}", last_error.as_ref().unwrap());
                 continue;
@@ -942,6 +1053,36 @@ mod tests {
         assert!(parse_metalink_xml(dtd).is_err());
         // 未知实体即便在非字段文本中也应拒绝
         assert!(parse_metalink_xml("<metalink><file name=\"a.bin\"><size>1</size>&xxe;</file></metalink>").is_err());
+    }
+
+    #[test]
+    fn test_sha1_matches_known_vectors_and_metalink_verify() {
+        let mut ctx = Sha1::new();
+        ctx.update(b"abc");
+        assert_eq!(hex::encode(ctx.finalize()), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        let mut ctx = Sha1::new();
+        ctx.update(&b"a".repeat(1000));
+        // 1000 * 'a' 的 SHA-1 已知值
+        assert_eq!(hex::encode(ctx.finalize()), "291e9a6c66994949b57ba5e650361e98fc36b1ba");
+
+        let hashes = vec![ParsedHash {
+            r#type: Some("sha1".to_string()),
+            value: "A9993E364706816ABA3E25717850C26C9CD0D89D".to_string(),
+        }];
+        assert!(MetalinkDownloader::verify_hashes(
+            &hashes,
+            "unused-md5",
+            "a9993e364706816aba3e25717850c26c9cd0d89d",
+            "unused-sha256",
+            "unused-sha512",
+        ));
+        let bad = vec![ParsedHash {
+            r#type: Some("sha-1".to_string()),
+            value: "0000000000000000000000000000000000000000".to_string(),
+        }];
+        assert!(!MetalinkDownloader::verify_hashes(
+            &bad, "x", "a9993e364706816aba3e25717850c26c9cd0d89d", "y", "z",
+        ));
     }
 
     #[test]

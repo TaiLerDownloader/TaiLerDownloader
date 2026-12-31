@@ -1,6 +1,6 @@
 #![cfg(feature = "socket")]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -9,11 +9,21 @@ use tokio::sync::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use super::downloader::{DownloadConfig, Event, EventType, HostPolicy};
 
-const SOCKET_SEND_QUEUE_SIZE: usize = 1024;
+/// 远程回调队列上限（非关键事件超限丢弃；关键事件始终排队）
+const SOCKET_SEND_QUEUE_SIZE: usize = 4096;
+/// 重连退避上限
+const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
 
 fn spawn_handle() -> tokio::runtime::Handle {
     tokio::runtime::Handle::try_current()
         .unwrap_or_else(|_| super::export::runtime_handle())
+}
+
+fn is_critical(event_type: &EventType) -> bool {
+    matches!(
+        event_type,
+        EventType::Start | EventType::StartOne | EventType::End | EventType::EndOne | EventType::Err
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,7 +39,9 @@ pub struct SocketClient {
     config: Arc<RwLock<DownloadConfig>>,
     connection: Arc<tokio::sync::Mutex<Option<tokio::net::TcpStream>>>,
     connected: Arc<AtomicBool>,
-    send_queue: tokio::sync::broadcast::Sender<Vec<u8>>,
+    /// 待发送队列（FIFO，支持建连前排队与失败重放；关键事件不丢）
+    send_queue: Arc<std::sync::Mutex<VecDeque<Vec<u8>>>>,
+    notify: Arc<tokio::sync::Notify>,
     done: Arc<AtomicBool>,
     close_once: Arc<AtomicBool>,
     started: Arc<AtomicBool>,
@@ -42,14 +54,15 @@ impl SocketClient {
             config,
             connection: Arc::new(Mutex::new(None)),
             connected: Arc::new(AtomicBool::new(false)),
-            send_queue: tokio::sync::broadcast::channel(SOCKET_SEND_QUEUE_SIZE).0,
+            send_queue: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+            notify: Arc::new(tokio::sync::Notify::new()),
             done: Arc::new(AtomicBool::new(false)),
             close_once: Arc::new(AtomicBool::new(false)),
             started: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    /// 显式启动回调连接与写循环（由下载器在启动时调用，确保主机策略已生效）
+    /// 显式启动回调连接与发送循环（由下载器在启动时调用，确保主机策略已生效）
     pub fn start(&self) {
         if self.address.is_empty() || self.started.swap(true, Ordering::SeqCst) {
             return;
@@ -58,11 +71,10 @@ impl SocketClient {
             return;
         }
         let handle = spawn_handle();
-        let connect_client = self.clone();
+        let client = self.clone();
         handle.spawn(async move {
-            connect_client.connect().await;
+            client.run_loop().await;
         });
-        self.start_write_loop(&handle);
     }
 
     /// 解析 socket 目标为 (host, port)，兼容 `host:port` 与 `http(s)://host:port/path` 形式
@@ -123,23 +135,15 @@ impl SocketClient {
         policy.resolve_checked(&host, port).await
     }
 
-    async fn connect(&self) {
-        if self.address.is_empty() {
-            return;
-        }
-
+    /// 建立单次连接（返回 permanent: 前缀表示策略拒绝，不应重试）
+    async fn connect(&self) -> Result<tokio::net::TcpStream, String> {
         let Some((host, port)) = Self::parse_target(&self.address) else {
-            eprintln!("Socket连接失败: 无效地址 {}", self.address);
-            return;
+            return Err(format!("permanent:无效的 Socket 回调地址: {}", self.address));
         };
-
         let policy = self.config.read().await.host_policy.clone();
         let addrs = match Self::resolve_target(&self.address, &policy).await {
             Ok(addrs) => addrs,
-            Err(e) => {
-                eprintln!("Socket 回调地址被拒绝: {} ({})", self.address, e);
-                return;
-            }
+            Err(e) => return Err(format!("permanent:Socket 回调地址被拒绝: {} ({})", self.address, e)),
         };
 
         let connect_res = tokio::time::timeout(Duration::from_secs(10), async {
@@ -154,57 +158,82 @@ impl SocketClient {
         }).await;
 
         match connect_res {
-            Ok(Ok(conn)) => {
-                let mut connection = self.connection.lock().await;
-                *connection = Some(conn);
-                self.connected.store(true, Ordering::SeqCst);
-            }
-            Ok(Err(e)) => {
-                eprintln!("Socket connection failed: {:?}", e);
-            }
-            Err(_) => {
-                eprintln!("Socket connection timed out: {}:{}", host, port);
-            }
+            Ok(Ok(conn)) => Ok(conn),
+            Ok(Err(e)) => Err(format!("Socket connection failed: {:?}", e)),
+            Err(_) => Err(format!("Socket connection timed out: {}:{}", host, port)),
         }
     }
 
-    fn start_write_loop(&self, handle: &tokio::runtime::Handle) {
-        let send_queue = self.send_queue.clone();
-        let connection = self.connection.clone();
-        let connected = self.connected.clone();
-        let done = self.done.clone();
+    async fn sleep_or_done(&self, duration: Duration) {
+        let deadline = tokio::time::Instant::now() + duration;
+        while !self.done.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::time::sleep(remaining.min(Duration::from_millis(100))).await;
+        }
+    }
 
-        handle.spawn(async move {
-            let mut receiver = send_queue.subscribe();
-
-            loop {
-                if done.load(Ordering::SeqCst) {
-                    break;
-                }
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_millis(200)) => {
-                        if done.load(Ordering::SeqCst) {
+    /// 连接/发送主循环：建连前事件排队，连接就绪后按序重放；写失败保留当前消息并退避重连
+    async fn run_loop(self) {
+        let mut backoff = Duration::from_millis(200);
+        loop {
+            if self.done.load(Ordering::SeqCst) {
+                break;
+            }
+            if !self.connected.load(Ordering::SeqCst) {
+                match self.connect().await {
+                    Ok(conn) => {
+                        let mut guard = self.connection.lock().await;
+                        *guard = Some(conn);
+                        self.connected.store(true, Ordering::SeqCst);
+                        backoff = Duration::from_millis(200);
+                    }
+                    Err(e) => {
+                        if let Some(perm) = e.strip_prefix("permanent:") {
+                            eprintln!("{}", perm);
                             break;
                         }
-                    }
-                    result = receiver.recv() => {
-                        match result {
-                            Ok(payload) => {
-                                if done.load(Ordering::SeqCst) {
-                                    break;
-                                }
-                                if let Err(e) = Self::write_raw(&connection, &connected, payload).await {
-                                    eprintln!("Write failed: {:?}", e);
-                                    break;
-                                }
-                            }
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                        }
+                        eprintln!("Socket connection failed: {}", e);
+                        self.sleep_or_done(backoff).await;
+                        backoff = (backoff * 2).min(MAX_RECONNECT_BACKOFF);
+                        continue;
                     }
                 }
             }
-        });
+
+            let payload = loop {
+                if self.done.load(Ordering::SeqCst) {
+                    return;
+                }
+                let popped = {
+                    let mut queue = self.send_queue.lock().unwrap_or_else(|e| e.into_inner());
+                    queue.pop_front()
+                };
+                if let Some(p) = popped {
+                    break p;
+                }
+                tokio::select! {
+                    _ = self.notify.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
+            };
+
+            if let Err(e) = Self::write_raw(&self.connection, &self.connected, payload.clone()).await {
+                eprintln!("Socket write failed, will reconnect: {:?}", e);
+                {
+                    let mut queue = self.send_queue.lock().unwrap_or_else(|e| e.into_inner());
+                    queue.push_front(payload);
+                }
+                self.connected.store(false, Ordering::SeqCst);
+                {
+                    let mut guard = self.connection.lock().await;
+                    *guard = None;
+                }
+                self.sleep_or_done(backoff).await;
+                backoff = (backoff * 2).min(MAX_RECONNECT_BACKOFF);
+                continue;
+            }
+            backoff = Duration::from_millis(200);
+        }
     }
 
     async fn write_raw(
@@ -229,9 +258,6 @@ impl SocketClient {
         if self.done.load(Ordering::SeqCst) {
             return;
         }
-        if !self.connected.load(Ordering::SeqCst) {
-            return;
-        }
 
         let data_bytes = match serde_json::to_string(&data) {
             Ok(bytes) => bytes,
@@ -254,16 +280,20 @@ impl SocketClient {
             }
         };
 
-        let json_data = format!("{}\n", json_data).into_bytes();
-
-        if event.event_type == EventType::Update {
-            let _ = self.send_queue.send(json_data);
-            return;
+        let critical = is_critical(&event.event_type);
+        {
+            let mut queue = self.send_queue.lock().unwrap_or_else(|e| e.into_inner());
+            if !critical && queue.len() >= SOCKET_SEND_QUEUE_SIZE {
+                return;
+            }
+            queue.push_back(format!("{}\n", json_data).into_bytes());
         }
+        self.notify.notify_waiters();
+    }
 
-        if self.send_queue.send(json_data).is_err() {
-            eprintln!("Socket send queue blocked, dropping non-progress message");
-        }
+    #[cfg(test)]
+    pub(crate) fn queued_len(&self) -> usize {
+        self.send_queue.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     pub fn close(&self) {
@@ -272,6 +302,7 @@ impl SocketClient {
         }
         self.done.store(true, Ordering::SeqCst);
         self.connected.store(false, Ordering::SeqCst);
+        self.notify.notify_waiters();
 
         let connection = self.connection.clone();
         let handle = spawn_handle();
@@ -293,6 +324,7 @@ impl Clone for SocketClient {
             connection: self.connection.clone(),
             connected: self.connected.clone(),
             send_queue: self.send_queue.clone(),
+            notify: self.notify.clone(),
             done: self.done.clone(),
             close_once: self.close_once.clone(),
             started: self.started.clone(),
@@ -352,4 +384,97 @@ mod tests {
             );
         }
     }
+
+    fn test_event(et: EventType) -> Event {
+        Event { event_type: et, name: "t".to_string(), show_name: "s".to_string(), id: "1".to_string() }
+    }
+
+    fn test_config() -> Arc<RwLock<DownloadConfig>> {
+        let task = super::super::downloader::DownloadTask {
+            url: "http://127.0.0.1:1/x".to_string(),
+            save_path: "/tmp/tld_socket_test.bin".to_string(),
+            show_name: "s".to_string(),
+            id: "1".to_string(),
+            headers: HashMap::new(),
+        };
+        Arc::new(RwLock::new(DownloadConfig::new(
+            vec![task], 1, 1, None, true, Some("127.0.0.1:1".to_string()), Some(true), "ua".to_string(), HashMap::new(),
+        )))
+    }
+
+    #[tokio::test]
+    async fn test_socket_queues_before_connect_and_replays_in_order() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let mut out = String::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while out.lines().count() < 3 && tokio::time::Instant::now() < deadline {
+                match tokio::time::timeout(Duration::from_millis(500), sock.read(&mut buf)).await {
+                    Ok(Ok(0)) | Err(_) => break,
+                    Ok(Ok(n)) => out.push_str(&String::from_utf8_lossy(&buf[..n])),
+                    Ok(Err(_)) => break,
+                }
+            }
+            out
+        });
+
+        let client = SocketClient::new(format!("127.0.0.1:{}", port), test_config());
+        // 连接尚未建立时发送：关键事件必须排队而不是丢弃
+        client.send_message(test_event(EventType::Start), HashMap::new()).await;
+        client.send_message(test_event(EventType::Update), HashMap::new()).await;
+        client.send_message(test_event(EventType::End), HashMap::new()).await;
+        assert_eq!(client.queued_len(), 3);
+        client.start();
+
+        let out = tokio::time::timeout(Duration::from_secs(8), server).await.unwrap().unwrap();
+        let start_pos = out.find("\"Type\":\"Start\"").expect(&out);
+        let update_pos = out.find("\"Type\":\"Update\"").expect(&out);
+        let end_pos = out.find("\"Type\":\"End\"").expect(&out);
+        assert!(start_pos < update_pos && update_pos < end_pos, "应按序重放: {}", out);
+        client.close();
+    }
+
+    #[tokio::test]
+    async fn test_socket_reconnects_after_write_failure_and_delivers_critical() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = tokio::time::timeout(Duration::from_secs(5), sock.read(&mut buf)).await;
+            let _ = first_tx.send(());
+            // 模拟连接中断
+            drop(sock);
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            let mut out = String::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+            while !out.contains("\"Type\":\"End\"") && tokio::time::Instant::now() < deadline {
+                match tokio::time::timeout(Duration::from_millis(500), sock2.read(&mut buf)).await {
+                    Ok(Ok(0)) | Err(_) => break,
+                    Ok(Ok(n)) => out.push_str(&String::from_utf8_lossy(&buf[..n])),
+                    Ok(Err(_)) => break,
+                }
+            }
+            out
+        });
+
+        let client = SocketClient::new(format!("127.0.0.1:{}", port), test_config());
+        client.start();
+        client.send_message(test_event(EventType::Start), HashMap::new()).await;
+        tokio::time::timeout(Duration::from_secs(5), first_rx).await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        client.send_message(test_event(EventType::Update), HashMap::new()).await;
+        client.send_message(test_event(EventType::End), HashMap::new()).await;
+
+        let out = tokio::time::timeout(Duration::from_secs(10), server).await.unwrap().unwrap();
+        assert!(out.contains("\"Type\":\"End\""), "写失败重连后关键事件 End 应送达: {}", out);
+        client.close();
+    }
+
 }

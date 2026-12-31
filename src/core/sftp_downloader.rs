@@ -169,6 +169,7 @@ impl HostKeyPolicy {
 }
 
 /// SSH Handler with strict host key verification
+#[derive(Clone)]
 struct SshHandler {
     policy: HostKeyPolicy,
 }
@@ -232,14 +233,28 @@ impl Downloader for SFTPDownloader {
         let config = Arc::new(ssh_config);
 
         let handler = SshHandler::new(host.clone(), port);
+        // 固定 DNS 解析结果并连接校验过的 SocketAddr，消除预校验与 russh 内部解析之间的 TOCTOU
+        let addrs = host_policy.resolve_checked(&host, port).await?;
         let mut session = tokio::select! {
             _ = token.cancelled() => return Err("cancelled".into()),
-            res = tokio::time::timeout(
-                Duration::from_secs(30),
-                russh::client::connect(config, (host.as_str(), port), handler),
-            ) => match res {
+            res = tokio::time::timeout(Duration::from_secs(30), async {
+                let mut last_err: Option<String> = None;
+                for addr in &addrs {
+                    match tokio::net::TcpStream::connect(addr).await {
+                        Ok(stream) => {
+                            let _ = stream.set_nodelay(true);
+                            match russh::client::connect_stream(config.clone(), stream, handler.clone()).await {
+                                Ok(session) => return Ok(session),
+                                Err(e) => last_err = Some(format!("SSH failed: {}", e)),
+                            }
+                        }
+                        Err(e) => last_err = Some(format!("SSH connect failed: {}", e)),
+                    }
+                }
+                Err(last_err.unwrap_or_else(|| "SSH connect failed: no address".to_string()))
+            }) => match res {
                 Ok(Ok(session)) => session,
-                Ok(Err(e)) => return Err(format!("SSH failed: {}", e).into()),
+                Ok(Err(e)) => return Err(e.into()),
                 Err(_) => return Err("SSH connect timed out".into()),
             }
         };
