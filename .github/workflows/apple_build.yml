@@ -81,26 +81,14 @@ jobs:
           if-no-files-found: error
 
   # ═══════════════════════════════════════════════════════════════
-  #  桌面平台 macOS 构建（独立 Apple workflow；容量取消由主流水线 apple-gate 区分容忍）
+  #  单一 macOS job：顺序构建 macOS x86_64 / aarch64 / iOS device / iOS sim
+  #  并直接运行 macOS 原生测试，将 macOS runner 需求从 4~5 台降到 1 台。
   # ═══════════════════════════════════════════════════════════════
-  build-macos:
+  macos-build-test:
     needs: prepare
+    runs-on: macos-latest
+    name: macOS/iOS 构建与测试 (macos-latest)
     timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            artifact_name: TaiLerDownloader.dylib
-            lib_name: libTaiLerDownloader.dylib
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            artifact_name: TaiLerDownloader_arm64.dylib
-            lib_name: libTaiLerDownloader.dylib
-
-    runs-on: ${{ matrix.os }}
-    name: ${{ matrix.artifact_name }} (${{ matrix.target }})
 
     steps:
       - name: 📥 检出代码
@@ -116,12 +104,11 @@ jobs:
 
       - name: 🦀 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          targets: ${{ matrix.target }}
 
       - name: 🔧 安装 CMake 和 Clang (macOS)
         run: |
-          brew install cmake llvm || true
+          set -euo pipefail
+          brew install cmake llvm
           echo "$(brew --prefix llvm)/bin" >> $GITHUB_PATH
 
       - name: 📦 缓存 Cargo
@@ -131,193 +118,172 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', '.cargo/**') }}
+          key: ${{ runner.os }}-apple-cargo-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', '.cargo/**') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-${{ matrix.target }}-
+            ${{ runner.os }}-apple-cargo-
 
-      - name: 🏗️ 编译 (原生)
-        run: cargo build --release --target ${{ matrix.target }}
-
-      - name: 📋 重命名产物
-        shell: bash
-        run: |
-          SRC="target/${{ matrix.target }}/release/${{ matrix.lib_name }}"
-          DST="${{ matrix.artifact_name }}"
-          cp "$SRC" "$DST"
-          echo "产物: $DST ($(du -h "$DST" | cut -f1))"
-
-      - name: 🔪 使用 strip -S 减小 macOS 体积（仅剥离调试符号）
-        run: strip -S ${{ matrix.artifact_name }}
-
-      - name: 🔍 校验产物架构与导出符号
-        shell: bash
-        run: |
-          bash scripts/validate_artifact.sh \
-            --kind macho \
-            --arch ${{ contains(matrix.target, 'aarch64') && 'arm64' || 'x86_64' }} \
-            --file "${{ matrix.artifact_name }}"
-
-      - name: 📤 上传产物
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ matrix.artifact_name }}
-          path: ${{ matrix.artifact_name }}
-          retention-days: 30
-          if-no-files-found: error
-
-  # ═══════════════════════════════════════════════════════════════
-  #  iOS 构建 (ARM64 Simulator / ARM64 Device)
-  # ═══════════════════════════════════════════════════════════════
-  build-ios:
-    needs: prepare
-    runs-on: macos-latest
-    name: TaiLerDownloader_ios.dylib (iOS)
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-ios
-            suffix: arm64_device
-          - target: aarch64-apple-ios-sim
-            suffix: arm64_simulator
-
-    steps:
-      - name: 📥 检出代码
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.checkout_ref || github.ref }}
-
-      - name: 📥 下载临时 Cargo.lock
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: cargo-lockfile
-          path: .
-
-      - name: 🦀 安装 Rust 工具链
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: 🔧 安装 iOS 目标
-        run: |
-          rustup target add ${{ matrix.target }} || true
-
-      - name: 📦 缓存 Cargo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ios-cargo-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', '.cargo/**') }}
-
-      - name: 🏗️ 编译 iOS 库
-        run: |
-          # iOS 需要 apple-sdk，macOS runner 自带
-          # 使用 NO_LTO 减少编译时间，iOS 不需要极致优化
-          # 设置 iOS 13.0 最低版本以修复 zstd 链接问题
-          export RUSTFLAGS="-C link-arg=-Wl,-dead_strip"
-          export IPHONEOS_DEPLOYMENT_TARGET=13.0
-          cargo build --release --target ${{ matrix.target }}
-
-      - name: 📋 重命名产物
-        run: |
-          SRC="target/${{ matrix.target }}/release/libTaiLerDownloader.dylib"
-          DST="TaiLerDownloader_ios_${{ matrix.suffix }}.dylib"
-          cp "$SRC" "$DST"
-          echo "产物: $DST ($(du -h "$DST" | cut -f1))"
-
-      - name: 🔪 使用 strip 减小 iOS 库体积
-        run: |
-          strip -S TaiLerDownloader_ios_${{ matrix.suffix }}.dylib
-
-      - name: 🔍 校验产物架构与导出符号
-        shell: bash
-        run: |
-          bash scripts/validate_artifact.sh \
-            --kind macho \
-            --arch arm64 \
-            --file "TaiLerDownloader_ios_${{ matrix.suffix }}.dylib"
-
-      - name: 📤 上传产物
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: TaiLerDownloader_ios_${{ matrix.suffix }}.dylib
-          path: TaiLerDownloader_ios_${{ matrix.suffix }}.dylib
-          retention-days: 30
-          if-no-files-found: error
-
-  # ═══════════════════════════════════════════════════════════════
-  #  测试 (macOS 原生，仅 build-macos 成功时运行；失败会被 apple-gate 判为真实失败)
-  # ═══════════════════════════════════════════════════════════════
-  test-macos:
-    needs: [prepare, build-macos]
-    if: ${{ needs.build-macos.result == 'success' }}
-    runs-on: macos-latest
-    name: 测试 (macos-latest)
-    timeout-minutes: 60
-
-    steps:
-      - name: 📥 检出代码
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.checkout_ref || github.ref }}
-
-      - name: 📥 下载临时 Cargo.lock
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: cargo-lockfile
-          path: .
-
-      - name: 🔍 检查产物是否存在
+      # ── 1/4: macOS x86_64（在 arm64 macOS runner 上交叉编译） ──
+      - name: 🏗️ [1/4] 编译 macOS x86_64 (x86_64-apple-darwin, 交叉编译)
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+          CMAKE_OSX_ARCHITECTURES: "x86_64"
         run: |
-          ARTIFACT_NAME="TaiLerDownloader_arm64.dylib"
-          FOUND=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" --paginate \
-            --jq ".artifacts[] | select(.name == \"${ARTIFACT_NAME}\" and (.expired | not)) | .name")
-          if [ -z "$FOUND" ]; then
-            echo "::error::build-macos 成功但未找到产物 ${ARTIFACT_NAME}，测试失败"
-            exit 1
-          fi
-          echo "✅ 产物存在: ${ARTIFACT_NAME}"
+          set -euo pipefail
+          echo "Target: x86_64-apple-darwin (host: $(uname -m), cross-compile)"
+          rustup target add x86_64-apple-darwin
+          export CC_x86_64_apple_darwin="$(xcrun --find clang)"
+          export CXX_x86_64_apple_darwin="$(xcrun --find clang++)"
+          export CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER="$(xcrun --find clang)"
+          cargo build --release --target x86_64-apple-darwin
 
-      - name: 📥 下载构建产物
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: 📋 [1/4] 重命名并 strip macOS x86_64 产物
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp target/x86_64-apple-darwin/release/libTaiLerDownloader.dylib TaiLerDownloader.dylib
+          strip -S TaiLerDownloader.dylib
+          echo "产物: TaiLerDownloader.dylib ($(du -h TaiLerDownloader.dylib | cut -f1))"
+
+      - name: 🔍 [1/4] 校验 macOS x86_64 产物架构与导出符号
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/validate_artifact.sh --kind macho --arch x86_64 --file TaiLerDownloader.dylib
+
+      - name: 📤 [1/4] 上传 macOS x86_64 产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TaiLerDownloader.dylib
+          path: TaiLerDownloader.dylib
+          retention-days: 30
+          if-no-files-found: error
+
+      # ── 2/4: macOS aarch64 ──
+      - name: 🏗️ [2/4] 编译 macOS aarch64 (aarch64-apple-darwin, 原生)
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          set -euo pipefail
+          echo "Target: aarch64-apple-darwin (host: $(uname -m), native)"
+          rustup target add aarch64-apple-darwin
+          cargo build --release --target aarch64-apple-darwin
+
+      - name: 📋 [2/4] 重命名并 strip macOS aarch64 产物
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp target/aarch64-apple-darwin/release/libTaiLerDownloader.dylib TaiLerDownloader_arm64.dylib
+          strip -S TaiLerDownloader_arm64.dylib
+          echo "产物: TaiLerDownloader_arm64.dylib ($(du -h TaiLerDownloader_arm64.dylib | cut -f1))"
+
+      - name: 🔍 [2/4] 校验 macOS aarch64 产物架构与导出符号
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/validate_artifact.sh --kind macho --arch arm64 --file TaiLerDownloader_arm64.dylib
+
+      - name: 📤 [2/4] 上传 macOS aarch64 产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: TaiLerDownloader_arm64.dylib
-          path: .
+          path: TaiLerDownloader_arm64.dylib
+          retention-days: 30
+          if-no-files-found: error
 
-      - name: 🔍 确认产物文件存在
+      # ── 3/4: iOS device ──
+      - name: 🏗️ [3/4] 编译 iOS device (aarch64-apple-ios)
+        shell: bash
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-dead_strip"
+          IPHONEOS_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          set -euo pipefail
+          echo "Target: aarch64-apple-ios (host: $(uname -m))"
+          rustup target add aarch64-apple-ios
+          cargo build --release --target aarch64-apple-ios
+
+      - name: 📋 [3/4] 重命名并 strip iOS device 产物
         shell: bash
         run: |
-          test -f TaiLerDownloader_arm64.dylib || { echo "::error::产物文件 TaiLerDownloader_arm64.dylib 不存在"; exit 1; }
+          set -euo pipefail
+          cp target/aarch64-apple-ios/release/libTaiLerDownloader.dylib TaiLerDownloader_ios_arm64_device.dylib
+          strip -S TaiLerDownloader_ios_arm64_device.dylib
+          echo "产物: TaiLerDownloader_ios_arm64_device.dylib ($(du -h TaiLerDownloader_ios_arm64_device.dylib | cut -f1))"
 
-      - name: 📋 重命名产物 (macOS)
+      - name: 🔍 [3/4] 校验 iOS device 产物架构与导出符号
         shell: bash
-        run: mv TaiLerDownloader_arm64.dylib TaiLerDownloader.dylib
-
-      - name: 🔧 安装 CMake 和 Clang (macOS)
         run: |
-          brew install cmake llvm || true
-          echo "$(brew --prefix llvm)/bin" >> $GITHUB_PATH
+          set -euo pipefail
+          bash scripts/validate_artifact.sh --kind macho --arch arm64 --file TaiLerDownloader_ios_arm64_device.dylib
 
+      - name: 📤 [3/4] 上传 iOS device 产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TaiLerDownloader_ios_arm64_device.dylib
+          path: TaiLerDownloader_ios_arm64_device.dylib
+          retention-days: 30
+          if-no-files-found: error
+
+      # ── 4/4: iOS simulator ──
+      - name: 🏗️ [4/4] 编译 iOS simulator (aarch64-apple-ios-sim)
+        shell: bash
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-dead_strip"
+          IPHONEOS_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          set -euo pipefail
+          echo "Target: aarch64-apple-ios-sim (host: $(uname -m))"
+          rustup target add aarch64-apple-ios-sim
+          cargo build --release --target aarch64-apple-ios-sim
+
+      - name: 📋 [4/4] 重命名并 strip iOS simulator 产物
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp target/aarch64-apple-ios-sim/release/libTaiLerDownloader.dylib TaiLerDownloader_ios_arm64_simulator.dylib
+          strip -S TaiLerDownloader_ios_arm64_simulator.dylib
+          echo "产物: TaiLerDownloader_ios_arm64_simulator.dylib ($(du -h TaiLerDownloader_ios_arm64_simulator.dylib | cut -f1))"
+
+      - name: 🔍 [4/4] 校验 iOS simulator 产物架构与导出符号
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/validate_artifact.sh --kind macho --arch arm64 --file TaiLerDownloader_ios_arm64_simulator.dylib
+
+      - name: 📤 [4/4] 上传 iOS simulator 产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TaiLerDownloader_ios_arm64_simulator.dylib
+          path: TaiLerDownloader_ios_arm64_simulator.dylib
+          retention-days: 30
+          if-no-files-found: error
+
+      # ── 原生测试（同一 macOS job 内直接执行，不再二次抢 runner） ──
       - name: 🐍 安装 Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
 
-      - name: 🧪 运行基础加载测试
+      - name: 📋 准备 macOS 原生测试产物
         shell: bash
         run: |
-          echo "验证动态库可被加载..."
+          set -euo pipefail
+          # 测试在 arm64 runner 上运行，将 x86_64 产物移出根目录，避免测试误加载错误架构
+          mv TaiLerDownloader.dylib target/TaiLerDownloader.x86_64.dylib
+          test -f TaiLerDownloader_arm64.dylib
+
+      - name: 🧪 运行基础加载测试 (macOS arm64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "验证动态库可被加载: TaiLerDownloader_arm64.dylib"
           python3 -c "
           import ctypes, sys
           try:
-              ctypes.CDLL('./TaiLerDownloader.dylib')
-              print('[SUCCESS] Load TaiLerDownloader.dylib')
+              ctypes.CDLL('./TaiLerDownloader_arm64.dylib')
+              print('[SUCCESS] Load TaiLerDownloader_arm64.dylib')
               sys.exit(0)
           except Exception as e:
               print(f'[FAILED] error: {e}')
@@ -326,11 +292,13 @@ jobs:
 
       - name: 🦀 运行 Rust 单元测试
         shell: bash
-        run: cargo test --workspace
+        run: |
+          set -euo pipefail
+          cargo test --workspace
 
       - name: 🧪 运行 Python 测试
         shell: bash
         run: |
+          set -euo pipefail
           pip install pytest==9.2.0
           python -m pytest test/ -v --tb=short
-
