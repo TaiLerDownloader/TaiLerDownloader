@@ -85,8 +85,8 @@ jobs:
   # ═══════════════════════════════════════════════════════════════
   macos-x86_64:
     needs: prepare
-    runs-on: macos-15-intel
-    name: macOS x86_64 构建与测试 (macos-15-intel)
+    runs-on: macos-26-intel
+    name: macOS x86_64 构建与测试 (macos-26-intel)
     timeout-minutes: 60
 
     steps:
@@ -192,8 +192,8 @@ jobs:
   # ═══════════════════════════════════════════════════════════════
   macos-arm64:
     needs: prepare
-    runs-on: macos-15
-    name: macOS arm64 + iOS 构建与测试 (macos-15)
+    runs-on: macos-26
+    name: macOS arm64 + iOS 构建与测试 (macos-26)
     timeout-minutes: 90
 
     steps:
