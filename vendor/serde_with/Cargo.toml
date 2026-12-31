@@ -106,8 +106,6 @@ base64 = [
     "dep:base64",
     "alloc",
 ]
-chrono = ["chrono_0_4"]
-chrono_0_4 = []
 default = [
     "std",
     "macros",
@@ -405,7 +403,7 @@ level = "warn"
 priority = -1
 
 [lints.rust.unexpected_cfgs]
-level = "warn"
+level = "allow"
 priority = 0
 check-cfg = []
 

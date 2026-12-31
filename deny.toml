@@ -1,8 +1,11 @@
-# cargo-deny 依赖策略配置（CI 在临时 lockfile 上执行 advisories/bans/sources 检查）
+# cargo-deny 依赖策略配置
 # 说明：仓库不提交 Cargo.lock，构建/测试不加 --locked。
+# CI 先由 resolve-deps job 生成临时 Cargo.lock（不提交），同一份 lockfile 同时用于
+# security-audit 与各平台构建，确保审计覆盖真实依赖图；并启用全部 features/targets。
 
 [graph]
 targets = []
+all-features = true
 
 [advisories]
 version = 2

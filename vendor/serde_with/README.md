@@ -207,3 +207,12 @@ for inclusion in the work by you, as defined in the Apache-2.0 license, shall
 be dual-licensed as above, without any additional terms or conditions.
 
 [`CONTRIBUTING.md`]: https://github.com/jonasbb/serde_with/blob/master/CONTRIBUTING.md
+
+## Local patch notice
+
+- Upstream: <https://github.com/jonasbb/serde_with> / crates.io `serde_with` `3.25.0`
+- License: MIT OR Apache-2.0 (see `LICENSE-MIT` / `LICENSE-APACHE`)
+- Patch: removed the optional `chrono_0_4` dependency and the dangling `chrono` /
+  `chrono_0_4` feature definitions so `chrono` cannot be pulled back into `Cargo.lock`.
+- Detection: CI runs `scripts/check_vendor_patches.py`; if upstream bumps this crate's
+  version or the path patch stops applying, the check fails. See `vendor/PATCHES.md`.

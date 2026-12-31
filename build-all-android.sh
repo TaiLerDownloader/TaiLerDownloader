@@ -3,36 +3,35 @@
 
 set -e
 
+ANDROID_NDK_VERSION="${ANDROID_NDK_VERSION:-30.0.16248370}"
+
 echo "========================================"
-echo "  TTHSD Android 全架构构建脚本"
+echo "  TLD Core Android 全架构构建脚本"
 echo "========================================"
 echo ""
 
-# 检测操作系统并设置 NDK 路径
-if [[ "$OSTYPE" == "darwin"* ]]; then
-    # macOS
-    NDK_PATH="$HOME/Library/Android/sdk/ndk/26.1.10909125"
-    CONFIG_FILE=".cargo/config-macos.toml"
+# 检测操作系统并设置 NDK 路径（与 CI 约定一致：ANDROID_NDK_HOME 优先）
+if [ -n "${ANDROID_NDK_HOME:-}" ]; then
+    NDK_PATH="$ANDROID_NDK_HOME"
+elif [[ "$OSTYPE" == "darwin"* ]]; then
+    NDK_PATH="$HOME/Library/Android/sdk/ndk/$ANDROID_NDK_VERSION"
 else
-    # Linux
-    NDK_PATH="$HOME/Android/Sdk/ndk/26.1.10909125"
-    CONFIG_FILE=".cargo/config-linux.toml"
+    NDK_PATH="${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}/ndk/$ANDROID_NDK_VERSION"
 fi
 
 # 检查 NDK 路径是否存在
 if [ ! -d "$NDK_PATH" ]; then
     echo "[错误] 找不到 Android NDK"
-    echo "请确保已安装 Android NDK"
+    echo "请设置 ANDROID_NDK_HOME 或安装 NDK $ANDROID_NDK_VERSION"
     echo "预期路径: $NDK_PATH"
     exit 1
 fi
 
 echo "[信息] 使用 NDK: $NDK_PATH"
-echo "[信息] 使用配置: $CONFIG_FILE"
 echo ""
 
-# 定义要编译的架构
-ARCHS=("arm64-v8a" "armeabi-v7a" "x86" "x86_64")
+# 定义要编译的架构（与 CI 矩阵保持一致）
+ARCHS=("arm64-v8a" "armeabi-v7a" "x86_64")
 
 # 检查是否已安装所有 Rust 目标
 echo "[信息] 检查 Rust 目标..."
@@ -43,9 +42,6 @@ for ARCH in "${ARCHS[@]}"; do
             ;;
         armeabi-v7a)
             TARGET="armv7-linux-androideabi"
-            ;;
-        x86)
-            TARGET="i686-linux-android"
             ;;
         x86_64)
             TARGET="x86_64-linux-android"

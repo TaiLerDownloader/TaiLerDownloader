@@ -8,21 +8,73 @@ on:
   pull_request:
     branches: [main, develop]
 
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # 固定外部工具链/NDK 版本（与本地脚本约定保持一致）
+  ANDROID_NDK_VERSION: "30.0.16248370"
+  OHOS_SDK_VERSION: "v5.0.3"
+  # openharmony-rs/ohos-sdk v5.0.3 的 ohos-sdk-windows_linux-public.tar.gz 校验和
+  OHOS_SDK_SHA256: "17cabf4aa94b02d9ee7366f49988eee549edbf6666a0743974aa5e1562f4cf88"
 
 jobs:
   # ═══════════════════════════════════════════════════════════════
-  #  供应链安全审计：临时副本生成 Cargo.lock 后运行 cargo audit / cargo deny
+  #  解析真实依赖图：生成临时 Cargo.lock（不提交），供审计与各平台构建共用
   #  （仓库按上游约定不提交 Cargo.lock，构建/测试不加 --locked）
   # ═══════════════════════════════════════════════════════════════
-  security-audit:
+  resolve-deps:
     runs-on: ubuntu-latest
-    name: 供应链安全审计 (cargo audit / cargo deny)
+    name: 解析依赖图 (临时 Cargo.lock)
+    timeout-minutes: 15
     steps:
       - name: 📥 检出代码
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: 🦀 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: 🧾 生成临时 Cargo.lock（不提交）
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo generate-lockfile
+          cargo metadata --format-version 1 --all-features > /dev/null
+          test -f Cargo.lock
+
+      - name: 📤 上传临时 Cargo.lock
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cargo-lockfile
+          path: Cargo.lock
+          retention-days: 1
+          if-no-files-found: error
+
+  # ═══════════════════════════════════════════════════════════════
+  #  供应链安全审计：基于 resolve-deps 生成的真实 lockfile 运行 cargo audit / cargo deny
+  # ═══════════════════════════════════════════════════════════════
+  security-audit:
+    needs: resolve-deps
+    if: ${{ needs.resolve-deps.result == 'success' }}
+    runs-on: ubuntu-latest
+    name: 供应链安全审计 (cargo audit / cargo deny)
+    timeout-minutes: 20
+    steps:
+      - name: 📥 检出代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: 📥 下载临时 Cargo.lock
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cargo-lockfile
+          path: .
 
       - name: 🦀 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -37,25 +89,27 @@ jobs:
         with:
           tool: cargo-deny
 
-      - name: 🔍 依赖漏洞与策略审计（临时目录生成 lockfile，不提交）
+      - name: 🔍 校验 vendor 补丁仍生效
+        shell: bash
+        run: python3 scripts/check_vendor_patches.py
+
+      - name: 🔍 依赖漏洞与策略审计（基于真实 lockfile）
         shell: bash
         run: |
           set -euo pipefail
-          TMP_DIR="$(mktemp -d)"
-          trap 'rm -rf "$TMP_DIR"' EXIT
-          cp -r Cargo.toml vendor src .cargo "$TMP_DIR"/
-          cd "$TMP_DIR"
-          cargo generate-lockfile
+          test -f Cargo.lock
           echo "== cargo audit =="
-          cargo audit --deny warnings
+          cargo audit --file Cargo.lock --deny warnings
           echo "== cargo deny check =="
-          cargo deny --config "$GITHUB_WORKSPACE/deny.toml" check advisories bans sources
+          cargo deny --config deny.toml check advisories bans sources
 
   # ═══════════════════════════════════════════════════════════════
   #  桌面平台构建 (Windows × AMD64 / ARM64)
   #  按系统拆分，便于各系统测试 job 独立判断对应构建结果
   # ═══════════════════════════════════════════════════════════════
   build-windows:
+    needs: resolve-deps
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -76,6 +130,12 @@ jobs:
       - name: 📥 检出代码
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: 📥 下载临时 Cargo.lock
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cargo-lockfile
+          path: .
+
       - name: 🦀 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -93,7 +153,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', '.cargo/**') }}
           restore-keys: |
             ${{ runner.os }}-cargo-${{ matrix.target }}-
 
@@ -126,17 +186,28 @@ jobs:
         if: matrix.target == 'aarch64-pc-windows-msvc'
         run: llvm-strip ${{ matrix.artifact_name }}
 
+      - name: 🔍 校验产物架构与导出符号
+        shell: bash
+        run: |
+          bash scripts/validate_artifact.sh \
+            --kind pe \
+            --arch ${{ matrix.target == 'aarch64-pc-windows-msvc' && 'arm64' || 'x86_64' }} \
+            --file "${{ matrix.artifact_name }}"
+
       - name: 📤 上传产物
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.artifact_name }}
           retention-days: 30
+          if-no-files-found: error
 
   # ═══════════════════════════════════════════════════════════════
   #  桌面平台构建 (Linux × AMD64 / ARM64)
   # ═══════════════════════════════════════════════════════════════
   build-linux:
+    needs: resolve-deps
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -158,6 +229,12 @@ jobs:
       - name: 📥 检出代码
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: 📥 下载临时 Cargo.lock
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cargo-lockfile
+          path: .
+
       - name: 🦀 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -166,7 +243,7 @@ jobs:
       - name: 🔧 安装 CMake 和 Clang (Ubuntu)
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake clang llvm
+          sudo apt-get install -y binutils cmake clang llvm
 
       - name: 📦 缓存 Cargo
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -175,13 +252,13 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', '.cargo/**') }}
           restore-keys: |
             ${{ runner.os }}-cargo-${{ matrix.target }}-
 
       - name: 🔧 安装 cross (ARM64 Linux 交叉编译)
         if: matrix.cross
-        run: cargo install cross --git https://github.com/cross-rs/cross
+        run: cargo install cross --git https://github.com/cross-rs/cross --rev c6efdb2f20a51d552338ba95cbc51de406a944aa
 
       - name: 🏗️ 编译 (原生)
         if: "!matrix.cross"
@@ -206,19 +283,33 @@ jobs:
           files: ${{ matrix.artifact_name }}
           args: --best --lzma
 
+      - name: 🔍 校验产物架构与导出符号
+        shell: bash
+        run: |
+          bash scripts/validate_artifact.sh \
+            --kind elf \
+            --arch ${{ contains(matrix.target, 'aarch64') && 'arm64' || 'x86_64' }} \
+            --file "${{ matrix.artifact_name }}"
+
       - name: 📤 上传产物
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.artifact_name }}
           retention-days: 30
+          if-no-files-found: error
 
   # ═══════════════════════════════════════════════════════════════
-  #  桌面平台 macOS 构建（与 Linux/Windows 解耦，避免容量取消连带跳过测试）
+  #  桌面平台 macOS 构建（与 Linux/Windows 解耦；hosted runner 容量不足时作为可选产物）
   # ═══════════════════════════════════════════════════════════════
   build-macos:
+    needs: resolve-deps
+    timeout-minutes: 75
+    # macOS hosted runner 容量不足时可能被 GitHub 放弃；作为可选产物，不阻塞必需流水线
+    continue-on-error: true
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         include:
           - os: macos-latest
@@ -237,6 +328,12 @@ jobs:
       - name: 📥 检出代码
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: 📥 下载临时 Cargo.lock
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cargo-lockfile
+          path: .
+
       - name: 🦀 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -254,7 +351,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', '.cargo/**') }}
           restore-keys: |
             ${{ runner.os }}-cargo-${{ matrix.target }}-
 
@@ -272,21 +369,34 @@ jobs:
       - name: 🔪 使用 strip -S 减小 macOS 体积（仅剥离调试符号）
         run: strip -S ${{ matrix.artifact_name }}
 
+      - name: 🔍 校验产物架构与导出符号
+        shell: bash
+        run: |
+          bash scripts/validate_artifact.sh \
+            --kind macho \
+            --arch ${{ contains(matrix.target, 'aarch64') && 'arm64' || 'x86_64' }} \
+            --file "${{ matrix.artifact_name }}"
+
       - name: 📤 上传产物
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.artifact_name }}
           retention-days: 30
+          if-no-files-found: error
 
   # ═══════════════════════════════════════════════════════════════
   #  iOS 构建 (ARM64 Simulator / ARM64 Device)
   # ═══════════════════════════════════════════════════════════════
   build-ios:
+    needs: resolve-deps
     runs-on: macos-latest
     name: TaiLerDownloader_ios.dylib (iOS)
+    timeout-minutes: 75
+    continue-on-error: true
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         include:
           - target: aarch64-apple-ios
@@ -297,6 +407,12 @@ jobs:
     steps:
       - name: 📥 检出代码
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: 📥 下载临时 Cargo.lock
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cargo-lockfile
+          path: .
 
       - name: 🦀 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -314,7 +430,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ios-cargo-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          key: ios-cargo-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', '.cargo/**') }}
 
       - name: 🏗️ 编译 iOS 库
         run: |
@@ -336,19 +452,30 @@ jobs:
         run: |
           strip -S TaiLerDownloader_ios_${{ matrix.suffix }}.dylib
 
+      - name: 🔍 校验产物架构与导出符号
+        shell: bash
+        run: |
+          bash scripts/validate_artifact.sh \
+            --kind macho \
+            --arch arm64 \
+            --file "TaiLerDownloader_ios_${{ matrix.suffix }}.dylib"
+
       - name: 📤 上传产物
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: TaiLerDownloader_ios_${{ matrix.suffix }}.dylib
           path: TaiLerDownloader_ios_${{ matrix.suffix }}.dylib
           retention-days: 30
+          if-no-files-found: error
 
   # ═══════════════════════════════════════════════════════════════
   #  Android 构建 (arm64-v8a / armeabi-v7a / x86_64)
   # ═══════════════════════════════════════════════════════════════
   build-android:
+    needs: resolve-deps
     runs-on: ubuntu-latest
     name: TaiLerDownloader_android.so (Android)
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -356,16 +483,25 @@ jobs:
           - abi: arm64-v8a
             target: aarch64-linux-android
             suffix: arm64
+            arch: arm64
           - abi: armeabi-v7a
             target: armv7-linux-androideabi
             suffix: armv7
+            arch: armv7
           - abi: x86_64
             target: x86_64-linux-android
             suffix: x86_64
+            arch: x86_64
 
     steps:
       - name: 📥 检出代码
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: 📥 下载临时 Cargo.lock
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cargo-lockfile
+          path: .
 
       - name: 🦀 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -375,7 +511,7 @@ jobs:
       - name: 🔧 安装 CMake 和 Clang (boring-sys2 依赖)
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake clang llvm
+          sudo apt-get install -y binutils cmake clang llvm
 
       - name: 📦 缓存 Cargo
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -384,10 +520,10 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: android-cargo-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          key: android-cargo-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', '.cargo/**') }}
 
       - name: 📱 安装 cargo-ndk
-        run: cargo install cargo-ndk
+        run: cargo install cargo-ndk --version 4.1.2
 
       - name: 🏗️ 编译 Android 库
         env:
@@ -395,7 +531,12 @@ jobs:
           BINDGEN_EXTRA_CLANG_ARGS_armv7-linux-androideabi: "--target=armv7a-linux-androideabi21"
           BINDGEN_EXTRA_CLANG_ARGS_x86_64-linux-android: "--target=x86_64-linux-android21"
         run: |
-          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          export ANDROID_NDK_HOME="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/ndk/${ANDROID_NDK_VERSION}"
+          if [ ! -d "$ANDROID_NDK_HOME" ]; then
+            echo "::error::未找到固定版本 Android NDK ${ANDROID_NDK_VERSION}: $ANDROID_NDK_HOME"
+            ls -la "${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/ndk" || true
+            exit 1
+          fi
           export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
           cargo ndk \
             --target ${{ matrix.abi }} \
@@ -421,19 +562,31 @@ jobs:
             x86_64) x86_64-linux-gnu-strip "$ARTIFACT" ;;
           esac
 
+      - name: 🔍 校验产物架构与导出符号
+        shell: bash
+        run: |
+          bash scripts/validate_artifact.sh \
+            --kind elf \
+            --arch ${{ matrix.arch }} \
+            --require-jni \
+            --file "TaiLerDownloader_android_${{ matrix.suffix }}.so"
+
       - name: 📤 上传产物
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: TaiLerDownloader_android_${{ matrix.suffix }}.so
           path: TaiLerDownloader_android_${{ matrix.suffix }}.so
           retention-days: 30
+          if-no-files-found: error
 
   # ═══════════════════════════════════════════════════════════════
   #  鸿蒙 HarmonyOS 构建 (ARM64 / x86_64)
   # ═══════════════════════════════════════════════════════════════
   build-harmony:
+    needs: resolve-deps
     runs-on: ubuntu-latest
     name: TaiLerDownloader_harmony.so (HarmonyOS)
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -449,10 +602,15 @@ jobs:
       - name: 📥 检出代码
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: 📥 下载临时 Cargo.lock
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cargo-lockfile
+          path: .
 
       - name: 🔧 安装系统依赖 (CMake + Clang/LLVM，boring-sys2 依赖)
         run: |
-          sudo apt-get update && sudo apt-get install -y make ninja-build jq cmake clang llvm
+          sudo apt-get update && sudo apt-get install -y binutils make ninja-build jq cmake clang llvm
           # boring-sys2 的 CMake 使用 --target=aarch64-linux-ohos，GCC 不支持，必须用 clang
           sudo update-alternatives --install /usr/bin/cc cc /usr/bin/clang 100
           sudo update-alternatives --install /usr/bin/c++ c++ /usr/bin/clang++ 100
@@ -460,7 +618,7 @@ jobs:
       - name: 📥 手动下载 OpenHarmony SDK
         id: setup-ohos
         run: |
-          SDK_VERSION="v5.0.3"
+          SDK_VERSION="${OHOS_SDK_VERSION}"
           SDK_DIR="$HOME/ohos-sdk"
           mkdir -p "$SDK_DIR" && cd "$SDK_DIR"
 
@@ -487,6 +645,9 @@ jobs:
             cat ohos-sdk-windows_linux-public.tar.gz.a? > ohos-sdk-windows_linux-public.tar.gz
             rm -f ohos-sdk-windows_linux-public.tar.gz.a?
           fi
+
+          # 固定校验和，防止 release 资产被替换
+          echo "${OHOS_SDK_SHA256}  ohos-sdk-windows_linux-public.tar.gz" | sha256sum -c -
 
           echo "📦 解压 SDK ..."
           tar -xf ohos-sdk-windows_linux-public.tar.gz
@@ -541,9 +702,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
-      - name: 🦀 安装 Rust nightly (OHOS 支持)
+      - name: 🦀 安装 Rust nightly (OHOS 支持，固定日期)
         uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
         with:
+          toolchain: nightly-2026-12-30
           targets: ${{ matrix.target }}
 
       - name: 📦 缓存 Cargo
@@ -553,7 +715,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: harmony-cargo-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          key: harmony-cargo-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', '.cargo/**') }}
 
       - name: 🏗️ 编译鸿蒙库
         env:
@@ -680,7 +842,7 @@ jobs:
           # 告知 cc crate 使用 libc++ 而非 libstdc++
           export CXXSTDLIB="c++"
 
-          cargo +nightly build --release --target ${{ matrix.target }}
+          cargo +nightly-2026-12-30 build --release --target ${{ matrix.target }}
 
       - name: 📋 重命名产物
         run: |
@@ -709,25 +871,41 @@ jobs:
           files: TaiLerDownloader_harmony_${{ matrix.suffix }}.so
           args: --best --lzma
 
+      - name: 🔍 校验产物架构与导出符号
+        shell: bash
+        run: |
+          bash scripts/validate_artifact.sh \
+            --kind elf \
+            --arch ${{ matrix.suffix == 'arm64' && 'arm64' || 'x86_64' }} \
+            --file "TaiLerDownloader_harmony_${{ matrix.suffix }}.so"
+
       - name: 📤 上传产物
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: TaiLerDownloader_harmony_${{ matrix.suffix }}.so
           path: TaiLerDownloader_harmony_${{ matrix.suffix }}.so
           retention-days: 30
+          if-no-files-found: error
 
   # ═══════════════════════════════════════════════════════════════
   #  测试 (Linux 原生，仅 build-linux 成功时运行；产物缺失则失败)
   # ═══════════════════════════════════════════════════════════════
   test-linux:
-    needs: build-linux
+    needs: [resolve-deps, build-linux]
     if: ${{ needs.build-linux.result == 'success' }}
     runs-on: ubuntu-latest
     name: 测试 (ubuntu-latest)
+    timeout-minutes: 45
 
     steps:
       - name: 📥 检出代码
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: 📥 下载临时 Cargo.lock
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cargo-lockfile
+          path: .
 
       - name: 🔍 检查产物是否存在
         shell: bash
@@ -788,21 +966,28 @@ jobs:
       - name: 🧪 运行 Python 测试
         shell: bash
         run: |
-          pip install pytest
+          pip install pytest==9.2.0
           python -m pytest test/ -v --tb=short
 
   # ═══════════════════════════════════════════════════════════════
   #  测试 (Windows 原生，仅 build-windows 成功时运行；产物缺失则失败)
   # ═══════════════════════════════════════════════════════════════
   test-windows:
-    needs: build-windows
+    needs: [resolve-deps, build-windows]
     if: ${{ needs.build-windows.result == 'success' }}
     runs-on: windows-latest
     name: 测试 (windows-latest)
+    timeout-minutes: 45
 
     steps:
       - name: 📥 检出代码
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: 📥 下载临时 Cargo.lock
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cargo-lockfile
+          path: .
 
       - name: 🔍 检查产物是否存在
         shell: bash
@@ -863,21 +1048,29 @@ jobs:
       - name: 🧪 运行 Python 测试
         shell: bash
         run: |
-          pip install pytest
+          pip install pytest==9.2.0
           python -m pytest test/ -v --tb=short
 
   # ═══════════════════════════════════════════════════════════════
-  #  测试 (macOS 原生，仅 build-macos 成功时运行；产物缺失则失败)
+  #  测试 (macOS 原生，仅 build-macos 成功时运行；hosted runner 容量不足时为可选)
   # ═══════════════════════════════════════════════════════════════
   test-macos:
-    needs: build-macos
+    needs: [resolve-deps, build-macos]
     if: ${{ needs.build-macos.result == 'success' }}
     runs-on: macos-latest
     name: 测试 (macos-latest)
+    timeout-minutes: 45
+    continue-on-error: true
 
     steps:
       - name: 📥 检出代码
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: 📥 下载临时 Cargo.lock
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cargo-lockfile
+          path: .
 
       - name: 🔍 检查产物是否存在
         shell: bash
@@ -940,19 +1133,43 @@ jobs:
       - name: 🧪 运行 Python 测试
         shell: bash
         run: |
-          pip install pytest
+          pip install pytest==9.2.0
           python -m pytest test/ -v --tb=short
 
   # ═══════════════════════════════════════════════════════════════
   #  发布 Release (仅在 tag 推送时触发)
   # ═══════════════════════════════════════════════════════════════
   release:
-    if: ${{ success() && startsWith(github.ref, 'refs/tags/v') }}
-    needs: [build-linux, build-windows, build-macos, build-android, build-ios, test-linux, test-windows, test-macos]
+    # 必需门禁（审计、Linux/Windows/Android/HarmonyOS 构建与测试）全部成功才发布；
+    # macOS/iOS 受 hosted runner 容量影响作为可选产物，不阻塞发布，避免发布永久卡死。
+    if: >-
+      ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') &&
+          needs.resolve-deps.result == 'success' &&
+          needs.security-audit.result == 'success' &&
+          needs.build-linux.result == 'success' &&
+          needs.build-windows.result == 'success' &&
+          needs.build-android.result == 'success' &&
+          needs.build-harmony.result == 'success' &&
+          needs.test-linux.result == 'success' &&
+          needs.test-windows.result == 'success' }}
+    needs:
+      - resolve-deps
+      - security-audit
+      - build-linux
+      - build-windows
+      - build-macos
+      - build-android
+      - build-ios
+      - build-harmony
+      - test-linux
+      - test-windows
+      - test-macos
     runs-on: ubuntu-latest
     name: 📦 发布 Release
+    timeout-minutes: 30
     permissions:
       contents: write
+      actions: read
 
     steps:
       - name: 📥 下载所有产物
@@ -961,38 +1178,65 @@ jobs:
           path: artifacts
 
       - name: 📦 打包为 7z
+        env:
+          REF_NAME: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
+          if [[ ! "$REF_NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::非法 tag 名称: $REF_NAME"
+            exit 1
+          fi
+
           sudo apt-get install -y p7zip-full
-          mkdir -p release_pkg
+          mkdir -p release_pkg/android release_pkg/ios release_pkg/harmony
 
-          # 桌面平台
-          cp artifacts/TaiLerDownloader.so/TaiLerDownloader.so release_pkg/ 2>/dev/null || true
-          cp artifacts/TaiLerDownloader_arm64.so/TaiLerDownloader_arm64.so release_pkg/ 2>/dev/null || true
-          cp artifacts/TaiLerDownloader.dll/TaiLerDownloader.dll release_pkg/ 2>/dev/null || true
-          cp artifacts/TaiLerDownloader_arm64.dll/TaiLerDownloader_arm64.dll release_pkg/ 2>/dev/null || true
-          cp artifacts/TaiLerDownloader.dylib/TaiLerDownloader.dylib release_pkg/ 2>/dev/null || true
-          cp artifacts/TaiLerDownloader_arm64.dylib/TaiLerDownloader_arm64.dylib release_pkg/ 2>/dev/null || true
+          copy_required() {
+            local src="$1" dst="$2"
+            if [ ! -f "$src" ]; then
+              echo "::error::缺少必需产物: $src"
+              exit 1
+            fi
+            cp "$src" "$dst"
+          }
 
-          # Android
-          mkdir -p release_pkg/android
-          cp artifacts/TaiLerDownloader_android_arm64.so/TaiLerDownloader_android_arm64.so release_pkg/android/ 2>/dev/null || true
-          cp artifacts/TaiLerDownloader_android_armv7.so/TaiLerDownloader_android_armv7.so release_pkg/android/ 2>/dev/null || true
-          cp artifacts/TaiLerDownloader_android_x86_64.so/TaiLerDownloader_android_x86_64.so release_pkg/android/ 2>/dev/null || true
+          copy_optional() {
+            local src="$1" dst="$2"
+            if [ -f "$src" ]; then
+              cp "$src" "$dst"
+              echo "包含可选 Apple 产物: $dst"
+            else
+              echo "::warning::可选 Apple 产物缺失（macOS/iOS runner 不可用或构建失败）: $src"
+            fi
+          }
 
-          # iOS
-          mkdir -p release_pkg/ios
-          cp artifacts/TaiLerDownloader_ios_arm64_device.dylib/TaiLerDownloader_ios_arm64_device.dylib release_pkg/ios/ 2>/dev/null || true
-          cp artifacts/TaiLerDownloader_ios_arm64_simulator.dylib/TaiLerDownloader_ios_arm64_simulator.dylib release_pkg/ios/ 2>/dev/null || true
+          # 桌面平台（Linux/Windows 必需）
+          copy_required artifacts/TaiLerDownloader.so/TaiLerDownloader.so release_pkg/TaiLerDownloader.so
+          copy_required artifacts/TaiLerDownloader_arm64.so/TaiLerDownloader_arm64.so release_pkg/TaiLerDownloader_arm64.so
+          copy_required artifacts/TaiLerDownloader.dll/TaiLerDownloader.dll release_pkg/TaiLerDownloader.dll
+          copy_required artifacts/TaiLerDownloader_arm64.dll/TaiLerDownloader_arm64.dll release_pkg/TaiLerDownloader_arm64.dll
 
-          # 鸿蒙
-          mkdir -p release_pkg/harmony
-          cp artifacts/TaiLerDownloader_harmony_arm64.so/TaiLerDownloader_harmony_arm64.so release_pkg/harmony/ 2>/dev/null || true
-          cp artifacts/TaiLerDownloader_harmony_x86_64.so/TaiLerDownloader_harmony_x86_64.so release_pkg/harmony/ 2>/dev/null || true
+          # 桌面平台（macOS 可选）
+          copy_optional artifacts/TaiLerDownloader.dylib/TaiLerDownloader.dylib release_pkg/TaiLerDownloader.dylib
+          copy_optional artifacts/TaiLerDownloader_arm64.dylib/TaiLerDownloader_arm64.dylib release_pkg/TaiLerDownloader_arm64.dylib
+
+          # Android（必需）
+          copy_required artifacts/TaiLerDownloader_android_arm64.so/TaiLerDownloader_android_arm64.so release_pkg/android/TaiLerDownloader_android_arm64.so
+          copy_required artifacts/TaiLerDownloader_android_armv7.so/TaiLerDownloader_android_armv7.so release_pkg/android/TaiLerDownloader_android_armv7.so
+          copy_required artifacts/TaiLerDownloader_android_x86_64.so/TaiLerDownloader_android_x86_64.so release_pkg/android/TaiLerDownloader_android_x86_64.so
+
+          # iOS（可选）
+          copy_optional artifacts/TaiLerDownloader_ios_arm64_device.dylib/TaiLerDownloader_ios_arm64_device.dylib release_pkg/ios/TaiLerDownloader_ios_arm64_device.dylib
+          copy_optional artifacts/TaiLerDownloader_ios_arm64_simulator.dylib/TaiLerDownloader_ios_arm64_simulator.dylib release_pkg/ios/TaiLerDownloader_ios_arm64_simulator.dylib
+
+          # 鸿蒙（必需）
+          copy_required artifacts/TaiLerDownloader_harmony_arm64.so/TaiLerDownloader_harmony_arm64.so release_pkg/harmony/TaiLerDownloader_harmony_arm64.so
+          copy_required artifacts/TaiLerDownloader_harmony_x86_64.so/TaiLerDownloader_harmony_x86_64.so release_pkg/harmony/TaiLerDownloader_harmony_x86_64.so
 
           ls -lhR release_pkg/
 
+          ARCHIVE="TaiLerDownloader-${REF_NAME}.7z"
           cd release_pkg
-          7z a -t7z -m0=lzma2 -mx=9 ../TaiLerDownloader-${{ github.ref_name }}.7z *
+          7z a -t7z -m0=lzma2 -mx=9 "../${ARCHIVE}" *
 
       - name: 🚀 创建 GitHub Release
         uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3

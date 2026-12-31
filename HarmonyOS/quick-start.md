@@ -44,7 +44,7 @@ build-harmonyos.bat
    ```typescript
    import { nativeModule } from '@kit.ArkTS';
 
-   const tthsdLib = nativeModule.loadLibrary('TTHSD');
+   const tthsdLib = nativeModule.loadLibrary('TaiLerDownloader');
 
    // 启动下载
    const taskId = tthsdLib.start_download(

@@ -1,4 +1,5 @@
-FROM ghcr.io/cross-rs/aarch64-unknown-linux-gnu:main
+# 固定基础镜像 digest，避免 :main 漂移
+FROM ghcr.io/cross-rs/aarch64-unknown-linux-gnu@sha256:a26134f59fbbe1e5ca5bbb855ab97eb8365de3d4c8a08efb2d6f6b475a79fd6a
 
 # boring-sys2 (BoringSSL) 的 CMake 构建需要:
 # 1. cmake (构建 BoringSSL)
