@@ -940,20 +940,20 @@ mod tests {
         let bad_headers = CString::new(r#"{"X-Test":"a\r\nb"}"#).unwrap();
 
         let id = get_downloader(
-            tasks.as_ptr(), 1, 1, 1, 0, false,
-            std::ptr::null(), std::ptr::null(), std::ptr::null(), bad_headers.as_ptr(),
+            tasks.as_ptr() as *const i8, 1, 1, 1, 0, false,
+            std::ptr::null(), std::ptr::null(), std::ptr::null(), bad_headers.as_ptr() as *const i8,
         );
         assert_eq!(id, -1, "CRLF 注入 header 应被拒绝");
 
         let bad_tasks = CString::new(r#"[{"url":"","save_path":"/tmp/x","show_name":"x","id":"1"}]"#).unwrap();
         let id = get_downloader(
-            bad_tasks.as_ptr(), 1, 1, 1, 0, false,
+            bad_tasks.as_ptr() as *const i8, 1, 1, 1, 0, false,
             std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(),
         );
         assert_eq!(id, -1, "空 URL 应被拒绝");
 
         let id = get_downloader(
-            tasks.as_ptr(), 1, 1, 1, 0, false,
+            tasks.as_ptr() as *const i8, 1, 1, 1, 0, false,
             std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(),
         );
         assert!(id > 0);
@@ -966,9 +966,9 @@ mod tests {
         let res = read_c_string_bounded(buf.as_ptr() as *const i8, 8);
         assert!(res.is_err(), "超过上限且无 NUL 的缓冲区应返回错误");
         let ok = CString::new("hello").unwrap();
-        assert_eq!(read_c_string_bounded(ok.as_ptr(), 16).unwrap().as_deref(), Some("hello"));
+        assert_eq!(read_c_string_bounded(ok.as_ptr() as *const i8, 16).unwrap().as_deref(), Some("hello"));
         let empty = CString::new("").unwrap();
-        assert!(read_c_string_bounded(empty.as_ptr(), 16).unwrap().is_none());
+        assert!(read_c_string_bounded(empty.as_ptr() as *const i8, 16).unwrap().is_none());
         assert!(read_c_string_bounded(std::ptr::null(), 16).unwrap().is_none());
     }
 
@@ -985,14 +985,14 @@ mod tests {
             r#"[{"url":"http://127.0.0.1:1/x.bin","save_path":"/tmp/tld_ffi_test2.bin","show_name":"x","id":"1"}]"#,
         ).unwrap();
         let id = get_downloader(
-            tasks.as_ptr(), 1, 1, 1, 0, false,
+            tasks.as_ptr() as *const i8, 1, 1, 1, 0, false,
             std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(),
         );
         assert!(id > 0);
         let bad = CString::new(r#"["bad host"]"#).unwrap();
-        assert_eq!(set_host_allowlist(id, bad.as_ptr()), -1);
+        assert_eq!(set_host_allowlist(id, bad.as_ptr() as *const i8), -1);
         let good = CString::new(r#"["127.0.0.1", "*.example.com"]"#).unwrap();
-        assert_eq!(set_host_allowlist(id, good.as_ptr()), 0);
+        assert_eq!(set_host_allowlist(id, good.as_ptr() as *const i8), 0);
         assert_eq!(set_block_private_hosts(id, true), 0);
         assert_eq!(set_block_private_hosts(id, false), 0);
         assert_eq!(set_host_allowlist(id, std::ptr::null()), 0);
@@ -1005,7 +1005,7 @@ mod tests {
             r#"[{"url":"http://127.0.0.1:1/x.bin","save_path":"/tmp/tld_ffi_test3.bin","show_name":"x","id":"1"}]"#,
         ).unwrap();
         let id = get_downloader(
-            tasks.as_ptr(), 1, 1, 1, 0, false,
+            tasks.as_ptr() as *const i8, 1, 1, 1, 0, false,
             std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(),
         );
         assert!(id > 0);
@@ -1029,7 +1029,7 @@ mod tests {
     fn test_handle_registry_detects_double_release_and_use_after_release() {
         let tasks = make_test_downloader_json("/tmp/tld_ffi_registry.bin");
         let id = get_downloader(
-            tasks.as_ptr(), 1, 1, 1, 0, false,
+            tasks.as_ptr() as *const i8, 1, 1, 1, 0, false,
             std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(),
         );
         assert!(id > 0);
@@ -1058,7 +1058,7 @@ mod tests {
     fn test_free_string_ignores_double_and_foreign_free() {
         let tasks = make_test_downloader_json("/tmp/tld_ffi_string.bin");
         let id = get_downloader(
-            tasks.as_ptr(), 1, 1, 1, 0, false,
+            tasks.as_ptr() as *const i8, 1, 1, 1, 0, false,
             std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(),
         );
         assert!(id > 0);
@@ -1103,7 +1103,7 @@ mod tests {
                     let path = format!("/tmp/tld_concurrent_{}_{}.bin", thread_idx, iter);
                     let tasks = make_test_downloader_json(&path);
                     let id = get_downloader(
-                        tasks.as_ptr(), 1, 1, 1, 0, false,
+                        tasks.as_ptr() as *const i8, 1, 1, 1, 0, false,
                         std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(),
                     );
                     assert!(id > 0);
@@ -1178,7 +1178,7 @@ mod tests {
         .unwrap();
         let cb = reentrant_callback as *const () as usize;
         let id = get_downloader(
-            tasks.as_ptr(), 1, 1, 1, cb, false,
+            tasks.as_ptr() as *const i8, 1, 1, 1, cb, false,
             std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(),
         );
         assert!(id > 0);
@@ -1208,7 +1208,7 @@ mod tests {
     fn test_pause_resume_stop_race_no_deadlock() {
         let tasks = make_test_downloader_json("/tmp/tld_ffi_race.bin");
         let id = get_downloader(
-            tasks.as_ptr(), 1, 1, 1, 0, false,
+            tasks.as_ptr() as *const i8, 1, 1, 1, 0, false,
             std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(),
         );
         assert!(id > 0);
