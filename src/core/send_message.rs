@@ -450,27 +450,37 @@ mod tests {
         );
     }
 
-    static ISOLATION_BLOCK_RELEASE: AtomicBool = AtomicBool::new(false);
-    static ISOLATION_BLOCKED_ENTERED: AtomicUsize = AtomicUsize::new(0);
-    static ISOLATION_OTHER_SEEN: AtomicUsize = AtomicUsize::new(0);
+    static ISO_TX: Mutex<Option<tokio::sync::mpsc::UnboundedSender<&'static str>>> = Mutex::new(None);
+    static ISO_RELEASE: Mutex<bool> = Mutex::new(false);
+    static ISO_RELEASE_CV: Condvar = Condvar::new();
 
-    extern "C" fn blocking_callback(_event: *const std::ffi::c_char, _data: *const std::ffi::c_char) {
-        ISOLATION_BLOCKED_ENTERED.fetch_add(1, Ordering::SeqCst);
-        while !ISOLATION_BLOCK_RELEASE.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(5));
+    fn iso_send(msg: &'static str) {
+        let guard = ISO_TX.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = guard.as_ref() {
+            let _ = tx.send(msg);
         }
     }
 
+    extern "C" fn blocking_callback(_event: *const std::ffi::c_char, _data: *const std::ffi::c_char) {
+        iso_send("blocked_entered");
+        let mut released = ISO_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+        while !*released {
+            released = ISO_RELEASE_CV.wait(released).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(released);
+        iso_send("blocked_exited");
+    }
+
     extern "C" fn fast_callback(_event: *const std::ffi::c_char, _data: *const std::ffi::c_char) {
-        ISOLATION_OTHER_SEEN.fetch_add(1, Ordering::SeqCst);
+        iso_send("fast");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_blocking_callback_does_not_head_of_line_block_other_callbacks() {
         let _serial = CALLBACK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        ISOLATION_BLOCK_RELEASE.store(false, Ordering::SeqCst);
-        ISOLATION_BLOCKED_ENTERED.store(0, Ordering::SeqCst);
-        ISOLATION_OTHER_SEEN.store(0, Ordering::SeqCst);
+        *ISO_RELEASE.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+        *ISO_TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
 
         let task = super::super::downloader::DownloadTask {
             url: "http://127.0.0.1:1/x".to_string(),
@@ -492,24 +502,36 @@ mod tests {
             Event { event_type: EventType::Start, name: "blocked".into(), show_name: "iso".into(), id: "1".into() },
             HashMap::new(), &cfg_blocked, &ws_client, &socket_client,
         ).await;
-        // 等待阻塞回调真正进入
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while ISOLATION_BLOCKED_ENTERED.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(ISOLATION_BLOCKED_ENTERED.load(Ordering::SeqCst), 1);
+        // 通过回调内发送的事件信号确定性等待阻塞回调进入
+        let entered = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("等待阻塞回调进入超时")
+            .expect("回调信号通道关闭");
+        assert_eq!(entered, "blocked_entered");
 
         // 另一个回调应能独立投递，不被阻塞回调队头阻塞
         let _ = send_message(
             Event { event_type: EventType::Start, name: "fast".into(), show_name: "iso".into(), id: "2".into() },
             HashMap::new(), &cfg_fast, &ws_client, &socket_client,
         ).await;
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while ISOLATION_OTHER_SEEN.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        let fast = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("等待独立回调投递超时（疑似被阻塞回调队头阻塞）")
+            .expect("回调信号通道关闭");
+        assert_eq!(fast, "fast", "其他下载器回调不应被阻塞回调队头阻塞");
+
+        // 条件变量释放阻塞回调，并等待其真正退出，避免测试间残留后台线程状态
+        {
+            let mut released = ISO_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+            *released = true;
+            ISO_RELEASE_CV.notify_all();
         }
-        let other_seen = ISOLATION_OTHER_SEEN.load(Ordering::SeqCst);
-        ISOLATION_BLOCK_RELEASE.store(true, Ordering::SeqCst);
-        assert_eq!(other_seen, 1, "其他下载器回调不应被阻塞回调队头阻塞");
+        let exited = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("等待阻塞回调退出超时")
+            .expect("回调信号通道关闭");
+        assert_eq!(exited, "blocked_exited");
+        *ISO_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
+
 }

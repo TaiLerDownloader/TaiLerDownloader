@@ -46,6 +46,7 @@ pub struct WebSocketClient {
     send_queue: Arc<std::sync::Mutex<VecDeque<Vec<u8>>>>,
     notify: Arc<tokio::sync::Notify>,
     done: Arc<AtomicBool>,
+    done_notify: Arc<tokio::sync::Notify>,
     close_once: Arc<AtomicBool>,
     started: Arc<AtomicBool>,
 }
@@ -60,6 +61,7 @@ impl WebSocketClient {
             send_queue: Arc::new(std::sync::Mutex::new(VecDeque::new())),
             notify: Arc::new(tokio::sync::Notify::new()),
             done: Arc::new(AtomicBool::new(false)),
+            done_notify: Arc::new(tokio::sync::Notify::new()),
             close_once: Arc::new(AtomicBool::new(false)),
             started: Arc::new(AtomicBool::new(false)),
         }
@@ -137,10 +139,12 @@ impl WebSocketClient {
     }
 
     async fn sleep_or_done(&self, duration: Duration) {
-        let deadline = tokio::time::Instant::now() + duration;
-        while !self.done.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            tokio::time::sleep(remaining.min(Duration::from_millis(100))).await;
+        if self.done.load(Ordering::SeqCst) {
+            return;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(duration) => {}
+            _ = self.done_notify.notified() => {}
         }
     }
 
@@ -152,9 +156,21 @@ impl WebSocketClient {
                 break;
             }
             if !self.connected.load(Ordering::SeqCst) {
-                match self.connect().await {
+                let connect_result = tokio::select! {
+                    res = self.connect() => res,
+                    _ = self.done_notify.notified() => break,
+                };
+                match connect_result {
                     Ok(stream) => {
+                        if self.done.load(Ordering::SeqCst) {
+                            drop(stream);
+                            break;
+                        }
                         let mut guard = self.connection.lock().await;
+                        if self.done.load(Ordering::SeqCst) {
+                            drop(stream);
+                            break;
+                        }
                         *guard = Some(stream);
                         self.connected.store(true, Ordering::SeqCst);
                         backoff = Duration::from_millis(200);
@@ -172,7 +188,7 @@ impl WebSocketClient {
                 }
             }
 
-            // 取下一个待发送消息；队列为空时等待通知（有限轮询以检查 done）
+            // 取下一个待发送消息；事件驱动等待（notify_one 保存许可避免丢失唤醒）
             let payload = loop {
                 if self.done.load(Ordering::SeqCst) {
                     return;
@@ -186,11 +202,14 @@ impl WebSocketClient {
                 }
                 tokio::select! {
                     _ = self.notify.notified() => {}
-                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                    _ = self.done_notify.notified() => {}
                 }
             };
 
             if let Err(e) = Self::write_raw(&self.connection, &self.connected, payload.clone()).await {
+                if self.done.load(Ordering::SeqCst) {
+                    return;
+                }
                 eprintln!("WebSocket write failed, will reconnect: {:?}", e);
                 // 放回队首保证顺序和关键事件不丢失
                 {
@@ -300,7 +319,8 @@ impl WebSocketClient {
             }
             queue.push_back(json_data.into_bytes());
         }
-        self.notify.notify_waiters();
+        // notify_one 会保存许可，避免发送与等待之间的唤醒丢失
+        self.notify.notify_one();
     }
 
     #[cfg(test)]
@@ -314,7 +334,8 @@ impl WebSocketClient {
         }
         self.done.store(true, Ordering::SeqCst);
         self.connected.store(false, Ordering::SeqCst);
-        self.notify.notify_waiters();
+        self.done_notify.notify_one();
+        self.notify.notify_one();
 
         let connection = self.connection.clone();
         let handle = spawn_handle();
@@ -337,6 +358,7 @@ impl Clone for WebSocketClient {
             send_queue: self.send_queue.clone(),
             notify: self.notify.clone(),
             done: self.done.clone(),
+            done_notify: self.done_notify.clone(),
             close_once: self.close_once.clone(),
             started: self.started.clone(),
         }

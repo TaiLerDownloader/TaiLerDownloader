@@ -43,8 +43,11 @@ pub struct SocketClient {
     send_queue: Arc<std::sync::Mutex<VecDeque<Vec<u8>>>>,
     notify: Arc<tokio::sync::Notify>,
     done: Arc<AtomicBool>,
+    done_notify: Arc<tokio::sync::Notify>,
     close_once: Arc<AtomicBool>,
     started: Arc<AtomicBool>,
+    #[cfg(test)]
+    fail_next_write: Arc<AtomicBool>,
 }
 
 impl SocketClient {
@@ -57,8 +60,11 @@ impl SocketClient {
             send_queue: Arc::new(std::sync::Mutex::new(VecDeque::new())),
             notify: Arc::new(tokio::sync::Notify::new()),
             done: Arc::new(AtomicBool::new(false)),
+            done_notify: Arc::new(tokio::sync::Notify::new()),
             close_once: Arc::new(AtomicBool::new(false)),
             started: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            fail_next_write: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -165,10 +171,12 @@ impl SocketClient {
     }
 
     async fn sleep_or_done(&self, duration: Duration) {
-        let deadline = tokio::time::Instant::now() + duration;
-        while !self.done.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            tokio::time::sleep(remaining.min(Duration::from_millis(100))).await;
+        if self.done.load(Ordering::SeqCst) {
+            return;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(duration) => {}
+            _ = self.done_notify.notified() => {}
         }
     }
 
@@ -180,9 +188,22 @@ impl SocketClient {
                 break;
             }
             if !self.connected.load(Ordering::SeqCst) {
-                match self.connect().await {
+                let connect_result = tokio::select! {
+                    res = self.connect() => res,
+                    _ = self.done_notify.notified() => break,
+                };
+                match connect_result {
                     Ok(conn) => {
+                        // 建连期间可能已 close：丢弃新连接避免泄漏
+                        if self.done.load(Ordering::SeqCst) {
+                            drop(conn);
+                            break;
+                        }
                         let mut guard = self.connection.lock().await;
+                        if self.done.load(Ordering::SeqCst) {
+                            drop(conn);
+                            break;
+                        }
                         *guard = Some(conn);
                         self.connected.store(true, Ordering::SeqCst);
                         backoff = Duration::from_millis(200);
@@ -211,13 +232,17 @@ impl SocketClient {
                 if let Some(p) = popped {
                     break p;
                 }
+                // 事件驱动等待：notify_one 会为先到的消息保存许可，避免丢失唤醒
                 tokio::select! {
                     _ = self.notify.notified() => {}
-                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                    _ = self.done_notify.notified() => {}
                 }
             };
 
-            if let Err(e) = Self::write_raw(&self.connection, &self.connected, payload.clone()).await {
+            if let Err(e) = self.write_raw(payload.clone()).await {
+                if self.done.load(Ordering::SeqCst) {
+                    return;
+                }
                 eprintln!("Socket write failed, will reconnect: {:?}", e);
                 {
                     let mut queue = self.send_queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -236,15 +261,15 @@ impl SocketClient {
         }
     }
 
-    async fn write_raw(
-        connection: &Arc<Mutex<Option<tokio::net::TcpStream>>>,
-        connected: &Arc<AtomicBool>,
-        payload: Vec<u8>,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        if !connected.load(Ordering::SeqCst) {
+    async fn write_raw(&self, payload: Vec<u8>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        #[cfg(test)]
+        if self.fail_next_write.swap(false, Ordering::SeqCst) {
+            return Err("injected write failure (test)".into());
+        }
+        if !self.connected.load(Ordering::SeqCst) {
             return Err("socket not connected".into());
         }
-        let mut conn_guard = connection.lock().await;
+        let mut conn_guard = self.connection.lock().await;
         let conn = conn_guard.as_mut().ok_or("socket not connected")?;
 
         tokio::time::timeout(Duration::from_secs(3), conn.write_all(&payload))
@@ -288,7 +313,13 @@ impl SocketClient {
             }
             queue.push_back(format!("{}\n", json_data).into_bytes());
         }
-        self.notify.notify_waiters();
+        // notify_one 会保存许可，即使 run_loop 尚未开始等待也不会丢失唤醒
+        self.notify.notify_one();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_next_write_failure(&self) {
+        self.fail_next_write.store(true, Ordering::SeqCst);
     }
 
     #[cfg(test)]
@@ -302,7 +333,8 @@ impl SocketClient {
         }
         self.done.store(true, Ordering::SeqCst);
         self.connected.store(false, Ordering::SeqCst);
-        self.notify.notify_waiters();
+        self.done_notify.notify_one();
+        self.notify.notify_one();
 
         let connection = self.connection.clone();
         let handle = spawn_handle();
@@ -326,8 +358,11 @@ impl Clone for SocketClient {
             send_queue: self.send_queue.clone(),
             notify: self.notify.clone(),
             done: self.done.clone(),
+            done_notify: self.done_notify.clone(),
             close_once: self.close_once.clone(),
             started: self.started.clone(),
+            #[cfg(test)]
+            fail_next_write: self.fail_next_write.clone(),
         }
     }
 }
@@ -404,20 +439,16 @@ mod tests {
 
     #[tokio::test]
     async fn test_socket_queues_before_connect_and_replays_in_order() {
-        use tokio::io::AsyncReadExt;
+        use tokio::io::{AsyncBufReadExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let mut out = String::new();
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            while out.lines().count() < 3 && tokio::time::Instant::now() < deadline {
-                match tokio::time::timeout(Duration::from_millis(500), sock.read(&mut buf)).await {
-                    Ok(Ok(0)) | Err(_) => break,
-                    Ok(Ok(n)) => out.push_str(&String::from_utf8_lossy(&buf[..n])),
-                    Ok(Err(_)) => break,
-                }
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(sock).lines();
+            let mut out = Vec::new();
+            while out.len() < 3 {
+                let line = lines.next_line().await.unwrap().expect("client closed before replay finished");
+                out.push(line);
             }
             out
         });
@@ -430,50 +461,80 @@ mod tests {
         assert_eq!(client.queued_len(), 3);
         client.start();
 
-        let out = tokio::time::timeout(Duration::from_secs(8), server).await.unwrap().unwrap();
-        let start_pos = out.find("\"Type\":\"Start\"").expect(&out);
-        let update_pos = out.find("\"Type\":\"Update\"").expect(&out);
-        let end_pos = out.find("\"Type\":\"End\"").expect(&out);
-        assert!(start_pos < update_pos && update_pos < end_pos, "应按序重放: {}", out);
+        // 服务端逐行 await 读取（事件驱动，无固定轮询/内部短超时），外层超时仅作防挂死兜底
+        let lines = tokio::time::timeout(Duration::from_secs(30), server)
+            .await
+            .expect("等待服务端接收重放消息超时")
+            .unwrap();
+        assert!(lines[0].contains("\"Type\":\"Start\""), "{:?}", lines);
+        assert!(lines[1].contains("\"Type\":\"Update\""), "{:?}", lines);
+        assert!(lines[2].contains("\"Type\":\"End\""), "{:?}", lines);
         client.close();
     }
 
     #[tokio::test]
     async fn test_socket_reconnects_after_write_failure_and_delivers_critical() {
-        use tokio::io::AsyncReadExt;
+        use tokio::io::{AsyncBufReadExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let (first_tx, first_rx) = tokio::sync::oneshot::channel::<()>();
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel::<String>();
         let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let _ = tokio::time::timeout(Duration::from_secs(5), sock.read(&mut buf)).await;
-            let _ = first_tx.send(());
-            // 模拟连接中断
-            drop(sock);
-            let (mut sock2, _) = listener.accept().await.unwrap();
-            let mut out = String::new();
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-            while !out.contains("\"Type\":\"End\"") && tokio::time::Instant::now() < deadline {
-                match tokio::time::timeout(Duration::from_millis(500), sock2.read(&mut buf)).await {
-                    Ok(Ok(0)) | Err(_) => break,
-                    Ok(Ok(n)) => out.push_str(&String::from_utf8_lossy(&buf[..n])),
-                    Ok(Err(_)) => break,
-                }
+            // 第一次连接：读到 Start 后立即断开，模拟连接中断
+            let (sock1, _) = listener.accept().await.unwrap();
+            let mut lines1 = BufReader::new(sock1).lines();
+            let first_line = lines1
+                .next_line()
+                .await
+                .unwrap()
+                .expect("first connection closed before Start");
+            let _ = first_tx.send(first_line);
+            drop(lines1);
+
+            // 第二次连接：必须收到之前写失败被放回队首的 Update 以及关键事件 End（顺序保持）
+            let (sock2, _) = listener.accept().await.unwrap();
+            let mut lines2 = BufReader::new(sock2).lines();
+            let mut received = Vec::new();
+            while !received.iter().any(|l: &String| l.contains("\"Type\":\"End\"")) {
+                let line = lines2
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("second connection closed before End arrived");
+                received.push(line);
             }
-            out
+            received
         });
 
         let client = SocketClient::new(format!("127.0.0.1:{}", port), test_config());
         client.start();
         client.send_message(test_event(EventType::Start), HashMap::new()).await;
-        tokio::time::timeout(Duration::from_secs(5), first_rx).await.unwrap().unwrap();
-        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // 用 oneshot 等待服务端确实收到第一连接上的 Start（事件驱动）
+        let first_line = tokio::time::timeout(Duration::from_secs(30), first_rx)
+            .await
+            .expect("等待首连接 Start 超时")
+            .unwrap();
+        assert!(first_line.contains("\"Type\":\"Start\""), "{}", first_line);
+
+        // 确定性注入下一次写失败：不依赖内核 RST/FIN 到达时机
+        client.inject_next_write_failure();
         client.send_message(test_event(EventType::Update), HashMap::new()).await;
         client.send_message(test_event(EventType::End), HashMap::new()).await;
 
-        let out = tokio::time::timeout(Duration::from_secs(10), server).await.unwrap().unwrap();
-        assert!(out.contains("\"Type\":\"End\""), "写失败重连后关键事件 End 应送达: {}", out);
+        let received = tokio::time::timeout(Duration::from_secs(30), server)
+            .await
+            .expect("等待重连后消息投递超时")
+            .unwrap();
+        assert_eq!(received.len(), 2, "第二次连接应恰好收到失败重放的 Update 与 End: {:?}", received);
+        let update_pos = received
+            .iter()
+            .position(|l| l.contains("\"Type\":\"Update\""))
+            .unwrap_or_else(|| panic!("缺少 Update: {:?}", received));
+        let end_pos = received
+            .iter()
+            .position(|l| l.contains("\"Type\":\"End\""))
+            .unwrap_or_else(|| panic!("缺少 End: {:?}", received));
+        assert!(update_pos < end_pos, "重连后消息顺序应保持: {:?}", received);
         client.close();
     }
 
