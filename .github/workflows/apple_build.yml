@@ -104,11 +104,13 @@ jobs:
       - name: 🦀 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - name: 🔧 安装 CMake 和 Clang (macOS x86_64)
+      - name: 🔧 检查系统构建工具 (CMake/Clang/SDK, x86_64)
+        shell: bash
         run: |
           set -euo pipefail
-          brew install cmake llvm
-          echo "$(brew --prefix llvm)/bin" >> $GITHUB_PATH
+          cmake --version
+          clang --version
+          xcrun --sdk macosx --show-sdk-path
 
       - name: 📦 缓存 Cargo (x86_64)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -211,11 +213,13 @@ jobs:
       - name: 🦀 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - name: 🔧 安装 CMake 和 Clang (macOS arm64)
+      - name: 🔧 检查系统构建工具 (CMake/Clang/SDK, arm64)
+        shell: bash
         run: |
           set -euo pipefail
-          brew install cmake llvm
-          echo "$(brew --prefix llvm)/bin" >> $GITHUB_PATH
+          cmake --version
+          clang --version
+          xcrun --sdk macosx --show-sdk-path
 
       - name: 📦 缓存 Cargo (arm64)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
