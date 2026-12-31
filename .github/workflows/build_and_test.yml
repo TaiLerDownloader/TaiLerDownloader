@@ -302,173 +302,6 @@ jobs:
           if-no-files-found: error
 
   # ═══════════════════════════════════════════════════════════════
-  #  桌面平台 macOS 构建（与 Linux/Windows 解耦；hosted runner 容量不足时作为可选产物）
-  # ═══════════════════════════════════════════════════════════════
-  build-macos:
-    needs: resolve-deps
-    timeout-minutes: 75
-    # macOS hosted runner 容量不足时可能被 GitHub 放弃；作为可选产物，不阻塞必需流水线
-    continue-on-error: true
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            artifact_name: TaiLerDownloader.dylib
-            lib_name: libTaiLerDownloader.dylib
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            artifact_name: TaiLerDownloader_arm64.dylib
-            lib_name: libTaiLerDownloader.dylib
-
-    runs-on: ${{ matrix.os }}
-    name: ${{ matrix.artifact_name }} (${{ matrix.target }})
-
-    steps:
-      - name: 📥 检出代码
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: 📥 下载临时 Cargo.lock
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: cargo-lockfile
-          path: .
-
-      - name: 🦀 安装 Rust 工具链
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: 🔧 安装 CMake 和 Clang (macOS)
-        run: |
-          brew install cmake llvm || true
-          echo "$(brew --prefix llvm)/bin" >> $GITHUB_PATH
-
-      - name: 📦 缓存 Cargo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', '.cargo/**') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-${{ matrix.target }}-
-
-      - name: 🏗️ 编译 (原生)
-        run: cargo build --release --target ${{ matrix.target }}
-
-      - name: 📋 重命名产物
-        shell: bash
-        run: |
-          SRC="target/${{ matrix.target }}/release/${{ matrix.lib_name }}"
-          DST="${{ matrix.artifact_name }}"
-          cp "$SRC" "$DST"
-          echo "产物: $DST ($(du -h "$DST" | cut -f1))"
-
-      - name: 🔪 使用 strip -S 减小 macOS 体积（仅剥离调试符号）
-        run: strip -S ${{ matrix.artifact_name }}
-
-      - name: 🔍 校验产物架构与导出符号
-        shell: bash
-        run: |
-          bash scripts/validate_artifact.sh \
-            --kind macho \
-            --arch ${{ contains(matrix.target, 'aarch64') && 'arm64' || 'x86_64' }} \
-            --file "${{ matrix.artifact_name }}"
-
-      - name: 📤 上传产物
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ matrix.artifact_name }}
-          path: ${{ matrix.artifact_name }}
-          retention-days: 30
-          if-no-files-found: error
-
-  # ═══════════════════════════════════════════════════════════════
-  #  iOS 构建 (ARM64 Simulator / ARM64 Device)
-  # ═══════════════════════════════════════════════════════════════
-  build-ios:
-    needs: resolve-deps
-    runs-on: macos-latest
-    name: TaiLerDownloader_ios.dylib (iOS)
-    timeout-minutes: 75
-    continue-on-error: true
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-ios
-            suffix: arm64_device
-          - target: aarch64-apple-ios-sim
-            suffix: arm64_simulator
-
-    steps:
-      - name: 📥 检出代码
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: 📥 下载临时 Cargo.lock
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: cargo-lockfile
-          path: .
-
-      - name: 🦀 安装 Rust 工具链
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: 🔧 安装 iOS 目标
-        run: |
-          rustup target add ${{ matrix.target }} || true
-
-      - name: 📦 缓存 Cargo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ios-cargo-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', '.cargo/**') }}
-
-      - name: 🏗️ 编译 iOS 库
-        run: |
-          # iOS 需要 apple-sdk，macOS runner 自带
-          # 使用 NO_LTO 减少编译时间，iOS 不需要极致优化
-          # 设置 iOS 13.0 最低版本以修复 zstd 链接问题
-          export RUSTFLAGS="-C link-arg=-Wl,-dead_strip"
-          export IPHONEOS_DEPLOYMENT_TARGET=13.0
-          cargo build --release --target ${{ matrix.target }}
-
-      - name: 📋 重命名产物
-        run: |
-          SRC="target/${{ matrix.target }}/release/libTaiLerDownloader.dylib"
-          DST="TaiLerDownloader_ios_${{ matrix.suffix }}.dylib"
-          cp "$SRC" "$DST"
-          echo "产物: $DST ($(du -h "$DST" | cut -f1))"
-
-      - name: 🔪 使用 strip 减小 iOS 库体积
-        run: |
-          strip -S TaiLerDownloader_ios_${{ matrix.suffix }}.dylib
-
-      - name: 🔍 校验产物架构与导出符号
-        shell: bash
-        run: |
-          bash scripts/validate_artifact.sh \
-            --kind macho \
-            --arch arm64 \
-            --file "TaiLerDownloader_ios_${{ matrix.suffix }}.dylib"
-
-      - name: 📤 上传产物
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: TaiLerDownloader_ios_${{ matrix.suffix }}.dylib
-          path: TaiLerDownloader_ios_${{ matrix.suffix }}.dylib
-          retention-days: 30
-          if-no-files-found: error
-
-  # ═══════════════════════════════════════════════════════════════
   #  Android 构建 (arm64-v8a / armeabi-v7a / x86_64)
   # ═══════════════════════════════════════════════════════════════
   build-android:
@@ -1053,96 +886,135 @@ jobs:
           python -m pytest test/ -v --tb=short
 
   # ═══════════════════════════════════════════════════════════════
-  #  测试 (macOS 原生，仅 build-macos 成功时运行；hosted runner 容量不足时为可选)
+  #  Apple lane 门禁：汇总独立 Apple workflow 的 job 结论
+  #  cancelled（runner 容量/排队超时）容忍；failure/timed_out 真实失败必须阻断
   # ═══════════════════════════════════════════════════════════════
-  test-macos:
-    needs: [resolve-deps, build-macos]
-    if: ${{ needs.build-macos.result == 'success' }}
-    runs-on: macos-latest
-    name: 测试 (macos-latest)
-    timeout-minutes: 45
-    continue-on-error: true
-
+  apple-gate:
+    needs: resolve-deps
+    if: ${{ needs.resolve-deps.result == 'success' }}
+    runs-on: ubuntu-latest
+    name: Apple lane 门禁 (cancelled 容忍 / failure 阻断)
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: write
+    outputs:
+      apple_run_id: ${{ steps.wait_apple.outputs.run-id }}
     steps:
-      - name: 📥 检出代码
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: 📥 下载临时 Cargo.lock
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: cargo-lockfile
-          path: .
-
-      - name: 🔍 检查产物是否存在
+      - name: 🍎 定位或触发 Apple 构建 run
+        id: wait_apple
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN_ID: ${{ github.run_id }}
+          CHECKOUT_REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          ARTIFACT_NAME="TaiLerDownloader_arm64.dylib"
-          FOUND=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" --paginate \
-            --jq ".artifacts[] | select(.name == \"${ARTIFACT_NAME}\" and (.expired | not)) | .name")
-          if [ -z "$FOUND" ]; then
-            echo "::error::build-macos 成功但未找到产物 ${ARTIFACT_NAME}，测试失败"
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            gh workflow run apple_build.yml --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH" \
+              -f source_run_id="$SOURCE_RUN_ID" -f checkout_ref="$CHECKOUT_REF"
+          fi
+          MAIN_CREATED_AT=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" --jq .created_at)
+          RUN_ID=""
+          for attempt in $(seq 1 36); do
+            RUN_ID=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow apple_build.yml --limit 30 \
+              --json databaseId,createdAt,displayTitle,event,headSha \
+              | python3 -c '
+          import sys, json, datetime
+          event, run_id, sha, main_created = sys.argv[1:5]
+          fmt = "%Y-%m-%dT%H:%M:%SZ"
+          base = datetime.datetime.strptime(main_created, fmt).replace(tzinfo=datetime.timezone.utc)
+          runs = json.load(sys.stdin)
+          cands = []
+          for r in runs:
+              t = datetime.datetime.strptime(r["createdAt"], fmt).replace(tzinfo=datetime.timezone.utc)
+              if event == "workflow_dispatch":
+                  if r.get("displayTitle") == f"Apple build ({run_id})":
+                      cands.append((t, r["databaseId"]))
+              elif r.get("headSha") == sha and r.get("event") == event and t >= base - datetime.timedelta(seconds=120):
+                  cands.append((t, r["databaseId"]))
+          cands.sort()
+          print(cands[-1][1] if cands else "")
+          ' "$GITHUB_EVENT_NAME" "$SOURCE_RUN_ID" "$GITHUB_SHA" "$MAIN_CREATED_AT")
+            [ -n "$RUN_ID" ] && break
+            echo "等待 Apple 构建 run 创建（第 $attempt 次）..."
+            sleep 5
+          done
+          [ -n "$RUN_ID" ] || { echo "::error::未找到 Apple 构建 run"; exit 1; }
+          echo "Apple run: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}"
+          echo "run-id=${RUN_ID}" >> "$GITHUB_OUTPUT"
+          DEADLINE=$(( $(date +%s) + 6600 ))
+          while :; do
+            STATUS=$(gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" --json status --jq .status)
+            [ "$STATUS" = "completed" ] && break
+            if [ "$(date +%s)" -ge "$DEADLINE" ]; then
+              echo "::error::等待 Apple 构建完成超时"
+              exit 1
+            fi
+            sleep 20
+          done
+          gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" --json conclusion,url --jq '"Apple run 完成: \(.conclusion) \(.url)"'
+
+      - name: 🧮 判定 Apple lane 结果（cancelled 容忍 / failure 阻断）
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPLE_RUN_ID: ${{ steps.wait_apple.outputs.run-id }}
+        run: |
+          set -euo pipefail
+          classify_jobs() {
+            local label="$1"
+            local failed=0 cancelled=0 success=0 skipped=0 name conclusion
+            while IFS='|' read -r name conclusion; do
+              echo "  [${label}] ${name}: ${conclusion}"
+              case "$conclusion" in
+                success) success=$((success+1)) ;;
+                skipped) skipped=$((skipped+1)) ;;
+                cancelled) cancelled=$((cancelled+1)) ;;
+                *) echo "::error::${label} 真实失败: ${name} (${conclusion})"; failed=1 ;;
+              esac
+            done
+            echo "[${label}] success=${success}, skipped=${skipped}, cancelled=${cancelled}, failed=${failed}"
+            [ "$failed" -eq 0 ]
+          }
+
+          # 受控自检：验证分类逻辑对 cancelled/skipped 容忍、对 failure/timed_out 阻断
+          if ! printf 'sim_success|success\nsim_cancelled|cancelled\nsim_skipped|skipped\n' | classify_jobs "门禁自检-容忍场景"; then
+            echo "::error::门禁自检失败：cancelled/skipped 不应被判定为失败"
             exit 1
           fi
-          echo "✅ 产物存在: ${ARTIFACT_NAME}"
+          if printf 'sim_success|success\nsim_failure|failure\n' | classify_jobs "门禁自检-失败场景" >/dev/null 2>&1; then
+            echo "::error::门禁自检失败：failure 必须被判定为失败"
+            exit 1
+          fi
+          if printf 'sim_success|success\nsim_timeout|timed_out\n' | classify_jobs "门禁自检-超时场景" >/dev/null 2>&1; then
+            echo "::error::门禁自检失败：timed_out 必须被判定为失败"
+            exit 1
+          fi
+          echo "✅ 门禁判定自检通过：cancelled/skipped 容忍，failure/timed_out 阻断"
 
-      - name: 📥 下载构建产物
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: TaiLerDownloader_arm64.dylib
-          path: .
+          JOBS_FILE="$(mktemp)"
+          trap 'rm -f "$JOBS_FILE"' EXIT
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${APPLE_RUN_ID}/jobs?per_page=100" --paginate \
+            --jq '.jobs[] | "\(.name)|\(.conclusion)"' > "$JOBS_FILE"
+          [ -s "$JOBS_FILE" ] || { echo "::error::Apple run 未返回任何 job"; exit 1; }
 
-      - name: 🔍 确认产物文件存在
-        shell: bash
-        run: |
-          test -f TaiLerDownloader_arm64.dylib || { echo "::error::产物文件 TaiLerDownloader_arm64.dylib 不存在"; exit 1; }
-
-      - name: 📋 重命名产物 (macOS)
-        shell: bash
-        run: mv TaiLerDownloader_arm64.dylib TaiLerDownloader.dylib
-
-      - name: 🔧 安装 CMake 和 Clang (macOS)
-        run: |
-          brew install cmake llvm || true
-          echo "$(brew --prefix llvm)/bin" >> $GITHUB_PATH
-
-      - name: 🐍 安装 Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.12'
-
-      - name: 🧪 运行基础加载测试
-        shell: bash
-        run: |
-          echo "验证动态库可被加载..."
-          python3 -c "
-          import ctypes, sys
-          try:
-              ctypes.CDLL('./TaiLerDownloader.dylib')
-              print('[SUCCESS] Load TaiLerDownloader.dylib')
-              sys.exit(0)
-          except Exception as e:
-              print(f'[FAILED] error: {e}')
-              sys.exit(1)
-          "
-
-      - name: 🦀 运行 Rust 单元测试
-        shell: bash
-        run: cargo test --workspace
-
-      - name: 🧪 运行 Python 测试
-        shell: bash
-        run: |
-          pip install pytest==9.2.0
-          python -m pytest test/ -v --tb=short
+          if ! classify_jobs "Apple 实际结果" < "$JOBS_FILE"; then
+            echo "::error::Apple lane 存在真实失败（failure/timed_out），本次运行判为失败并阻断发布"
+            exit 1
+          fi
+          if grep -q '|cancelled$' "$JOBS_FILE"; then
+            echo "::warning::Apple lane 存在 cancelled（runner 容量/排队超时），按约定容忍，不阻塞整体结论与发布"
+          fi
+          echo "✅ Apple gate 通过（仅 cancelled/skipped 被容忍，无真实失败）"
 
   # ═══════════════════════════════════════════════════════════════
   #  发布 Release (仅在 tag 推送时触发)
   # ═══════════════════════════════════════════════════════════════
   release:
-    # 必需门禁（审计、Linux/Windows/Android/HarmonyOS 构建与测试）全部成功才发布；
-    # macOS/iOS 受 hosted runner 容量影响作为可选产物，不阻塞发布，避免发布永久卡死。
+    # 必需门禁全部成功才发布；Apple lane 由 apple-gate 判定：
+    # cancelled 容忍不阻塞发布，failure/timed_out 会令 apple-gate 失败从而阻断发布。
     if: >-
       ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') &&
           needs.resolve-deps.result == 'success' &&
@@ -1152,19 +1024,18 @@ jobs:
           needs.build-android.result == 'success' &&
           needs.build-harmony.result == 'success' &&
           needs.test-linux.result == 'success' &&
-          needs.test-windows.result == 'success' }}
+          needs.test-windows.result == 'success' &&
+          needs.apple-gate.result == 'success' }}
     needs:
       - resolve-deps
       - security-audit
       - build-linux
       - build-windows
-      - build-macos
       - build-android
-      - build-ios
       - build-harmony
       - test-linux
       - test-windows
-      - test-macos
+      - apple-gate
     runs-on: ubuntu-latest
     name: 📦 发布 Release
     timeout-minutes: 30
@@ -1177,6 +1048,23 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
+
+      - name: 🍎 下载 Apple 产物（成功时）
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPLE_RUN_ID: ${{ needs.apple-gate.outputs.apple_run_id }}
+        run: |
+          set -euo pipefail
+          if [ -z "$APPLE_RUN_ID" ]; then
+            echo "::warning::未获取到 Apple run ID，跳过 Apple 产物下载"
+            exit 0
+          fi
+          if gh run download "$APPLE_RUN_ID" --repo "$GITHUB_REPOSITORY" --dir artifacts --pattern 'TaiLerDownloader*.dylib'; then
+            echo "已下载 Apple 产物"
+          else
+            echo "::warning::Apple 产物不可用（可能因 runner 容量 cancelled），发布包将不包含 Apple 库"
+          fi
 
       - name: 📦 打包为 7z
         env:
