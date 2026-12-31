@@ -893,15 +893,17 @@ jobs:
     needs: resolve-deps
     if: ${{ needs.resolve-deps.result == 'success' }}
     runs-on: ubuntu-latest
-    name: Apple lane 门禁 (cancelled 容忍 / failure 阻断)
-    timeout-minutes: 120
+    name: Apple lane 门禁 (cancelled 自动重排 / failure 阻断)
+    # 时间预算：单次尝试最坏 15m 排队 + 75m job = 90m；3 次尝试 270m；
+    # 轮询上限 285m，job timeout 300m，均低于 GitHub 6 小时 job 上限。
+    timeout-minutes: 300
     permissions:
       contents: read
       actions: write
     outputs:
       apple_run_id: ${{ steps.wait_apple.outputs.run-id }}
     steps:
-      - name: 🍎 定位或触发 Apple 构建 run
+      - name: 🍎 Apple lane 重排与判定（最多 3 次尝试）
         id: wait_apple
         shell: bash
         env:
@@ -909,58 +911,6 @@ jobs:
           SOURCE_RUN_ID: ${{ github.run_id }}
           CHECKOUT_REF: ${{ github.ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        run: |
-          set -euo pipefail
-          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            gh workflow run apple_build.yml --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH" \
-              -f source_run_id="$SOURCE_RUN_ID" -f checkout_ref="$CHECKOUT_REF"
-          fi
-          MAIN_CREATED_AT=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" --jq .created_at)
-          RUN_ID=""
-          for attempt in $(seq 1 36); do
-            RUN_ID=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow apple_build.yml --limit 30 \
-              --json databaseId,createdAt,displayTitle,event,headSha \
-              | python3 -c '
-          import sys, json, datetime
-          event, run_id, sha, main_created = sys.argv[1:5]
-          fmt = "%Y-%m-%dT%H:%M:%SZ"
-          base = datetime.datetime.strptime(main_created, fmt).replace(tzinfo=datetime.timezone.utc)
-          runs = json.load(sys.stdin)
-          cands = []
-          for r in runs:
-              t = datetime.datetime.strptime(r["createdAt"], fmt).replace(tzinfo=datetime.timezone.utc)
-              if event == "workflow_dispatch":
-                  if r.get("displayTitle") == f"Apple build ({run_id})":
-                      cands.append((t, r["databaseId"]))
-              elif r.get("headSha") == sha and r.get("event") == event and t >= base - datetime.timedelta(seconds=120):
-                  cands.append((t, r["databaseId"]))
-          cands.sort()
-          print(cands[-1][1] if cands else "")
-          ' "$GITHUB_EVENT_NAME" "$SOURCE_RUN_ID" "$GITHUB_SHA" "$MAIN_CREATED_AT")
-            [ -n "$RUN_ID" ] && break
-            echo "等待 Apple 构建 run 创建（第 $attempt 次）..."
-            sleep 5
-          done
-          [ -n "$RUN_ID" ] || { echo "::error::未找到 Apple 构建 run"; exit 1; }
-          echo "Apple run: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}"
-          echo "run-id=${RUN_ID}" >> "$GITHUB_OUTPUT"
-          DEADLINE=$(( $(date +%s) + 6600 ))
-          while :; do
-            STATUS=$(gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" --json status --jq .status)
-            [ "$STATUS" = "completed" ] && break
-            if [ "$(date +%s)" -ge "$DEADLINE" ]; then
-              echo "::error::等待 Apple 构建完成超时"
-              exit 1
-            fi
-            sleep 20
-          done
-          gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" --json conclusion,url --jq '"Apple run 完成: \(.conclusion) \(.url)"'
-
-      - name: 🧮 判定 Apple lane 结果（cancelled 容忍 / failure 阻断）
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          APPLE_RUN_ID: ${{ steps.wait_apple.outputs.run-id }}
         run: |
           set -euo pipefail
           classify_jobs() {
@@ -994,20 +944,115 @@ jobs:
           fi
           echo "✅ 门禁判定自检通过：cancelled/skipped 容忍，failure/timed_out 阻断"
 
-          JOBS_FILE="$(mktemp)"
-          trap 'rm -f "$JOBS_FILE"' EXIT
-          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${APPLE_RUN_ID}/jobs?per_page=100" --paginate \
-            --jq '.jobs[] | "\(.name)|\(.conclusion)"' > "$JOBS_FILE"
-          [ -s "$JOBS_FILE" ] || { echo "::error::Apple run 未返回任何 job"; exit 1; }
+          OVERALL_DEADLINE=$(( $(date +%s) + 17100 ))
+          MAIN_CREATED_AT=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" --jq .created_at)
+          FINAL_RUN_ID=""
+          ATTEMPT=1
 
-          if ! classify_jobs "Apple 实际结果" < "$JOBS_FILE"; then
-            echo "::error::Apple lane 存在真实失败（failure/timed_out），本次运行判为失败并阻断发布"
-            exit 1
-          fi
-          if grep -q '|cancelled$' "$JOBS_FILE"; then
-            echo "::warning::Apple lane 存在 cancelled（runner 容量/排队超时），按约定容忍，不阻塞整体结论与发布"
-          fi
-          echo "✅ Apple gate 通过（仅 cancelled/skipped 被容忍，无真实失败）"
+          while [ "$ATTEMPT" -le 3 ]; do
+            echo "===== Apple 第 ${ATTEMPT}/3 次尝试开始 ====="
+            if [ "$ATTEMPT" -eq 1 ]; then
+              if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+                echo "第 1/3 次尝试：workflow_dispatch 手动触发 Apple workflow"
+                if ! gh workflow run apple_build.yml --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH" \
+                  -f source_run_id="$SOURCE_RUN_ID" -f checkout_ref="$CHECKOUT_REF" -f attempt="1"; then
+                  echo "::error::第 1/3 次尝试触发 Apple workflow 失败（API 拒绝/权限不足/run 状态不允许）"
+                  exit 1
+                fi
+              fi
+            else
+              echo "准备重排：第 ${ATTEMPT}/3 次尝试（上一轮仅 cancelled 且无 failure/timed_out）"
+              if ! gh workflow run apple_build.yml --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH" \
+                -f source_run_id="$SOURCE_RUN_ID" -f checkout_ref="$CHECKOUT_REF" -f attempt="$ATTEMPT"; then
+                echo "::error::Apple 第 ${ATTEMPT}/3 次重排触发失败（API 拒绝/权限不足/run 状态不允许）"
+                exit 1
+              fi
+            fi
+
+            RUN_ID=""
+            for wait in $(seq 1 36); do
+              if [ "$ATTEMPT" -eq 1 ] && [ "$GITHUB_EVENT_NAME" != "workflow_dispatch" ]; then
+                RUN_ID=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow apple_build.yml --limit 30 \
+                  --json databaseId,createdAt,displayTitle,event,headSha \
+                  | python3 -c '
+          import sys, json, datetime
+          event, run_id, sha, main_created = sys.argv[1:5]
+          fmt = "%Y-%m-%dT%H:%M:%SZ"
+          base = datetime.datetime.strptime(main_created, fmt).replace(tzinfo=datetime.timezone.utc)
+          runs = json.load(sys.stdin)
+          cands = []
+          for r in runs:
+              t = datetime.datetime.strptime(r["createdAt"], fmt).replace(tzinfo=datetime.timezone.utc)
+              if event == "workflow_dispatch":
+                  if r.get("displayTitle") == f"Apple build ({run_id}) attempt 1":
+                      cands.append((t, r["databaseId"]))
+              elif r.get("headSha") == sha and r.get("event") == event and t >= base - datetime.timedelta(seconds=120):
+                  cands.append((t, r["databaseId"]))
+          cands.sort()
+          print(cands[-1][1] if cands else "")
+          ' "$GITHUB_EVENT_NAME" "$SOURCE_RUN_ID" "$GITHUB_SHA" "$MAIN_CREATED_AT")
+              else
+                RUN_ID=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow apple_build.yml --limit 30 \
+                  --json databaseId,displayTitle \
+                  | python3 -c 'import sys,json; target=sys.argv[1]; runs=json.load(sys.stdin); m=[r["databaseId"] for r in runs if r.get("displayTitle")==target]; print(m[0] if m else "")' \
+                    "Apple build (${SOURCE_RUN_ID}) attempt ${ATTEMPT}")
+              fi
+              [ -n "$RUN_ID" ] && break
+              echo "等待第 ${ATTEMPT}/3 次 Apple run 创建（第 ${wait} 次）..."
+              sleep 5
+            done
+            [ -n "$RUN_ID" ] || { echo "::error::未找到 Apple 第 ${ATTEMPT}/3 次尝试的 run"; exit 1; }
+            echo "第 ${ATTEMPT}/3 次尝试 Apple run: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}"
+
+            while :; do
+              STATUS=$(gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" --json status --jq .status)
+              [ "$STATUS" = "completed" ] && break
+              if [ "$(date +%s)" -ge "$OVERALL_DEADLINE" ]; then
+                echo "::error::等待 Apple 第 ${ATTEMPT}/3 次尝试完成超时（总等待预算 285 分钟已用尽）"
+                exit 1
+              fi
+              sleep 20
+            done
+            RUN_CONCLUSION=$(gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" --json conclusion --jq .conclusion)
+            echo "第 ${ATTEMPT}/3 次尝试 run ${RUN_ID} 完成: conclusion=${RUN_CONCLUSION}"
+
+            JOBS_FILE="$(mktemp)"
+            gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/jobs?per_page=100" --paginate \
+              --jq '.jobs[] | "\(.name)|\(.conclusion)"' > "$JOBS_FILE"
+            if [ ! -s "$JOBS_FILE" ]; then
+              rm -f "$JOBS_FILE"
+              echo "::error::Apple 第 ${ATTEMPT}/3 次尝试 run 未返回任何 job"
+              exit 1
+            fi
+            if ! classify_jobs "Apple 第 ${ATTEMPT}/3 次实际结果" < "$JOBS_FILE"; then
+              rm -f "$JOBS_FILE"
+              echo "::error::Apple 第 ${ATTEMPT}/3 次尝试存在真实失败（failure/timed_out），立即失败，不重排"
+              exit 1
+            fi
+            if grep -q '|cancelled$' "$JOBS_FILE"; then
+              echo "第 ${ATTEMPT}/3 次尝试存在 cancelled 且无 failure/timed_out；该次各 job 结论:"
+              cat "$JOBS_FILE"
+              rm -f "$JOBS_FILE"
+              if [ "$ATTEMPT" -lt 3 ]; then
+                echo "第 ${ATTEMPT}/3 次尝试仅 cancelled，无真实失败，准备自动重排为第 $((ATTEMPT+1))/3 次"
+                ATTEMPT=$((ATTEMPT+1))
+                continue
+              else
+                echo "::warning::Apple lane 第 3/3 次尝试仍有 cancelled（runner 容量/排队超时）且无真实失败，次数用尽，按约定容忍放行"
+                FINAL_RUN_ID="$RUN_ID"
+                break
+              fi
+            else
+              rm -f "$JOBS_FILE"
+              echo "✅ Apple lane 第 ${ATTEMPT}/3 次尝试无 failure/timed_out 且无 cancelled"
+              FINAL_RUN_ID="$RUN_ID"
+              break
+            fi
+          done
+
+          [ -n "$FINAL_RUN_ID" ] || { echo "::error::Apple lane 未得到最终尝试 run"; exit 1; }
+          echo "最终 Apple run: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${FINAL_RUN_ID}"
+          echo "run-id=${FINAL_RUN_ID}" >> "$GITHUB_OUTPUT"
 
   # ═══════════════════════════════════════════════════════════════
   #  发布 Release (仅在 tag 推送时触发)

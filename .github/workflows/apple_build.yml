@@ -13,13 +13,18 @@ on:
         required: false
         default: ''
         type: string
+      attempt:
+        description: Apple lane 逻辑尝试序号（1-3，仅用于日志与 run 名）
+        required: false
+        default: '1'
+        type: string
   push:
     branches: [main, develop]
     tags: ['v*', 'test_v*']
   pull_request:
     branches: [main, develop]
 
-run-name: Apple build (${{ inputs.source_run_id || github.sha }})
+run-name: Apple build (${{ inputs.source_run_id || github.sha }}) attempt ${{ inputs.attempt || '1' }}
 
 permissions:
   contents: read
@@ -87,7 +92,7 @@ jobs:
     needs: prepare
     runs-on: macos-26-intel
     name: macOS x86_64 构建与测试 (macos-26-intel)
-    timeout-minutes: 60
+    timeout-minutes: 45
 
     steps:
       - name: 📥 检出代码
@@ -196,7 +201,7 @@ jobs:
     needs: prepare
     runs-on: macos-26
     name: macOS arm64 + iOS 构建与测试 (macos-26)
-    timeout-minutes: 90
+    timeout-minutes: 75
 
     steps:
       - name: 📥 检出代码
