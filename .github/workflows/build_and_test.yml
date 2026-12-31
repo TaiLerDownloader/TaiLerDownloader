@@ -809,9 +809,10 @@ jobs:
         run: |
           set -euo pipefail
           # windows-11-arm 原生构建时 btls-sys 不再走交叉编译分支，BoringSSL CMake 会按宿主误判为 x64 并强制要求 NASM；
-          # 通过工具链文件关闭汇编，改走纯 C 路径，避免依赖 NASM（其不支持 ARM64）。
+          # 通过工具链文件关闭汇编，改走纯 C 路径，并固定动态 CRT，避免 debug(test) 构建与 Rust 链接 CRT 不一致。
           cat > "$RUNNER_TEMP/arm64-noasm.cmake" <<'EOF'
           set(OPENSSL_NO_ASM ON CACHE BOOL "" FORCE)
+          set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL" CACHE STRING "" FORCE)
           EOF
           cat "$RUNNER_TEMP/arm64-noasm.cmake"
 
