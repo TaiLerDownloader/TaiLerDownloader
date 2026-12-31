@@ -804,7 +804,21 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-windows-arm64-cargo-
 
+      - name: 🔧 配置 Windows arm64 CMake 工具链 (关闭 BoringSSL 汇编)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # windows-11-arm 原生构建时 btls-sys 不再走交叉编译分支，BoringSSL CMake 会按宿主误判为 x64 并强制要求 NASM；
+          # 通过工具链文件关闭汇编，改走纯 C 路径，避免依赖 NASM（其不支持 ARM64）。
+          cat > "$RUNNER_TEMP/arm64-noasm.cmake" <<'EOF'
+          set(OPENSSL_NO_ASM ON CACHE BOOL "" FORCE)
+          EOF
+          cat "$RUNNER_TEMP/arm64-noasm.cmake"
+
       - name: 🏗️ 原生编译 Windows arm64
+        env:
+          CMAKE_TOOLCHAIN_FILE_aarch64-pc-windows-msvc: ${{ runner.temp }}/arm64-noasm.cmake
+          CMAKE_TOOLCHAIN_FILE_aarch64_pc_windows_msvc: ${{ runner.temp }}/arm64-noasm.cmake
         run: cargo build --release --target aarch64-pc-windows-msvc
 
       - name: 📋 重命名 Windows arm64 产物
