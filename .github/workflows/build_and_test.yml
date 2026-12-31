@@ -861,6 +861,9 @@ jobs:
 
       - name: 🦀 运行 Rust 单元测试 (Windows arm64 原生)
         shell: bash
+        env:
+          CMAKE_TOOLCHAIN_FILE_aarch64-pc-windows-msvc: ${{ runner.temp }}/arm64-noasm.cmake
+          CMAKE_TOOLCHAIN_FILE_aarch64_pc_windows_msvc: ${{ runner.temp }}/arm64-noasm.cmake
         run: |
           set -euo pipefail
           cargo test --workspace
