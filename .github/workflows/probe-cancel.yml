@@ -1,0 +1,40 @@
+name: probe-cancel
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fail-me:
+    runs-on: ubuntu-latest
+    steps:
+      - run: exit 1
+
+  after-fail:
+    needs: fail-me
+    if: ${{ always() && needs.fail-me.result == 'failure' }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "after-fail ran: ${{ needs.fail-me.result }}"
+
+  cancel-me:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: sleep 240
+
+  after-cancel-always:
+    needs: cancel-me
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "after-cancel-always ran: ${{ needs.cancel-me.result }}"
+
+  after-cancel-match:
+    needs: cancel-me
+    if: ${{ always() && needs.cancel-me.result == 'cancelled' }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "after-cancel-match ran: ${{ needs.cancel-me.result }}"
