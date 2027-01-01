@@ -507,6 +507,35 @@ jobs:
       - name: 🔧 安装系统依赖 (CMake/Clang/LLVM/jq/unzip/QEMU+amd64 运行库)
         run: |
           set -euo pipefail
+          # arm64 镜像默认源是 ports.ubuntu.com（无 amd64 包）；把 arm64 源限定为 arm64，
+          # 另加官方 archive/security 的 amd64 源，用于安装 qemu-x86_64 运行 NDK/OHOS x86_64 工具链所需运行库。
+          sudo python3 - <<'PY'
+          from pathlib import Path
+          p = Path('/etc/apt/sources.list.d/ubuntu.sources')
+          if p.exists():
+              blocks = p.read_text().strip().split('\n\n')
+              out = []
+              for b in blocks:
+                  if 'ports.ubuntu.com' in b and 'Architectures:' not in b:
+                      b = b + '\nArchitectures: arm64'
+                  out.append(b)
+              p.write_text('\n\n'.join(out) + '\n')
+          PY
+          sudo tee /etc/apt/sources.list.d/ubuntu-amd64.sources >/dev/null <<'EOF'
+          Types: deb
+          URIs: http://archive.ubuntu.com/ubuntu
+          Suites: noble noble-updates noble-backports
+          Components: main universe
+          Architectures: amd64
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+
+          Types: deb
+          URIs: http://security.ubuntu.com/ubuntu
+          Suites: noble-security
+          Components: main universe
+          Architectures: amd64
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
           sudo dpkg --add-architecture amd64
           sudo apt-get update
           sudo apt-get install -y binutils cmake clang llvm jq unzip qemu-user-static binfmt-support
