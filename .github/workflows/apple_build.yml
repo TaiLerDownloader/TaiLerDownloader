@@ -372,3 +372,154 @@ jobs:
           set -euo pipefail
           pip install pytest==9.2.0
           python -m pytest test/ -v --tb=short
+
+  # ═══════════════════════════════════════════════════════════════
+  #  arm64 回退：macos-26 抢不到机器被 cancelled 时，在 Intel runner 上交叉构建
+  #  （产物名与主 job 一致，逐个校验架构与符号，不跑 arm64 运行时测试）
+  # ═══════════════════════════════════════════════════════════════
+  macos-arm64-fallback:
+    needs: macos-arm64
+    if: ${{ always() && needs.macos-arm64.result == 'cancelled' }}
+    runs-on: macos-26-intel
+    name: macOS arm64 + iOS 回退交叉构建 (macos-26-intel fallback)
+    timeout-minutes: 60
+
+    steps:
+      - name: 📥 检出代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref || github.ref }}
+
+      - name: 📥 下载临时 Cargo.lock
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cargo-lockfile
+          path: .
+
+      - name: 🦀 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: 🔧 检查系统构建工具 (CMake/Clang/SDK, arm64 fallback)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --version
+          clang --version
+          xcrun --sdk macosx --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphonesimulator --show-sdk-path
+
+      - name: 📦 缓存 Cargo (arm64 fallback on x86_64)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-macos-x86_64-arm64-fallback-cargo-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', '.cargo/**') }}
+          restore-keys: |
+            ${{ runner.os }}-macos-x86_64-arm64-fallback-cargo-
+
+      # ── 1/3: macOS arm64 ──
+      - name: 🏗️ [fallback 1/3] 交叉编译 macOS arm64 (aarch64-apple-darwin)
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          set -euo pipefail
+          echo "Target: aarch64-apple-darwin (host: $(uname -m), cross)"
+          rustup target add aarch64-apple-darwin
+          cargo build --release --target aarch64-apple-darwin
+
+      - name: 📋 [fallback 1/3] 重命名并 strip macOS arm64 产物
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp target/aarch64-apple-darwin/release/libTaiLerDownloader.dylib TaiLerDownloader_arm64.dylib
+          strip -S TaiLerDownloader_arm64.dylib
+          echo "产物: TaiLerDownloader_arm64.dylib ($(du -h TaiLerDownloader_arm64.dylib | cut -f1))"
+
+      - name: 🔍 [fallback 1/3] 校验 macOS arm64 产物架构与导出符号
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/validate_artifact.sh --kind macho --arch arm64 --file TaiLerDownloader_arm64.dylib
+
+      - name: 📤 [fallback 1/3] 上传 macOS arm64 产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TaiLerDownloader_arm64.dylib
+          path: TaiLerDownloader_arm64.dylib
+          retention-days: 30
+          if-no-files-found: error
+          overwrite: true
+
+      # ── 2/3: iOS device ──
+      - name: 🏗️ [fallback 2/3] 交叉编译 iOS device (aarch64-apple-ios)
+        shell: bash
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-dead_strip"
+          IPHONEOS_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          set -euo pipefail
+          echo "Target: aarch64-apple-ios (host: $(uname -m), cross)"
+          rustup target add aarch64-apple-ios
+          cargo build --release --target aarch64-apple-ios
+
+      - name: 📋 [fallback 2/3] 重命名并 strip iOS device 产物
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp target/aarch64-apple-ios/release/libTaiLerDownloader.dylib TaiLerDownloader_ios_arm64_device.dylib
+          strip -S TaiLerDownloader_ios_arm64_device.dylib
+          echo "产物: TaiLerDownloader_ios_arm64_device.dylib ($(du -h TaiLerDownloader_ios_arm64_device.dylib | cut -f1))"
+
+      - name: 🔍 [fallback 2/3] 校验 iOS device 产物架构与导出符号
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/validate_artifact.sh --kind macho --arch arm64 --file TaiLerDownloader_ios_arm64_device.dylib
+
+      - name: 📤 [fallback 2/3] 上传 iOS device 产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TaiLerDownloader_ios_arm64_device.dylib
+          path: TaiLerDownloader_ios_arm64_device.dylib
+          retention-days: 30
+          if-no-files-found: error
+          overwrite: true
+
+      # ── 3/3: iOS simulator ──
+      - name: 🏗️ [fallback 3/3] 交叉编译 iOS simulator (aarch64-apple-ios-sim)
+        shell: bash
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-dead_strip"
+          IPHONEOS_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          set -euo pipefail
+          echo "Target: aarch64-apple-ios-sim (host: $(uname -m), cross)"
+          rustup target add aarch64-apple-ios-sim
+          cargo build --release --target aarch64-apple-ios-sim
+
+      - name: 📋 [fallback 3/3] 重命名并 strip iOS simulator 产物
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp target/aarch64-apple-ios-sim/release/libTaiLerDownloader.dylib TaiLerDownloader_ios_arm64_simulator.dylib
+          strip -S TaiLerDownloader_ios_arm64_simulator.dylib
+          echo "产物: TaiLerDownloader_ios_arm64_simulator.dylib ($(du -h TaiLerDownloader_ios_arm64_simulator.dylib | cut -f1))"
+
+      - name: 🔍 [fallback 3/3] 校验 iOS simulator 产物架构与导出符号
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/validate_artifact.sh --kind macho --arch arm64 --file TaiLerDownloader_ios_arm64_simulator.dylib
+
+      - name: 📤 [fallback 3/3] 上传 iOS simulator 产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TaiLerDownloader_ios_arm64_simulator.dylib
+          path: TaiLerDownloader_ios_arm64_simulator.dylib
+          retention-days: 30
+          if-no-files-found: error
+          overwrite: true

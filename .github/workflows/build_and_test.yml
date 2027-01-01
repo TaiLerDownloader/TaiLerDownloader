@@ -893,8 +893,9 @@ jobs:
     if: ${{ needs.resolve-deps.result == 'success' }}
     runs-on: ubuntu-latest
     name: Apple lane 门禁 (cancelled 自动重排 / failure 阻断)
-    # 时间预算：单次尝试最坏 15m 排队 + 75m job = 90m；3 次尝试 270m；
-    # 轮询上限 285m，job timeout 300m，均低于 GitHub 6 小时 job 上限。
+    # 时间预算：单次尝试最坏 15m arm64 排队被 cancelled + 60m Intel fallback 交叉构建 = 75m；
+    # 3 次尝试 225m；轮询上限 285m，job timeout 300m，覆盖「15m 排队 + 一次 Intel 构建」，
+    # 且低于 GitHub 6 小时 job 上限。
     timeout-minutes: 300
     permissions:
       contents: read
@@ -914,34 +915,127 @@ jobs:
           set -euo pipefail
           classify_jobs() {
             local label="$1"
-            local failed=0 cancelled=0 success=0 skipped=0 name conclusion
+            local failed=0 cancelled=0 success=0 skipped=0 other_cancelled=0 name conclusion
+            local prepare="missing" x86="missing" arm64="missing" fallback="missing"
+            CLASSIFY_CANCELLED=0
             while IFS='|' read -r name conclusion; do
+              [ -n "${name:-}" ] || continue
               echo "  [${label}] ${name}: ${conclusion}"
               case "$conclusion" in
                 success) success=$((success+1)) ;;
                 skipped) skipped=$((skipped+1)) ;;
-                cancelled) cancelled=$((cancelled+1)) ;;
+                cancelled) ;;
                 *) echo "::error::${label} 真实失败: ${name} (${conclusion})"; failed=1 ;;
               esac
+              case "$name" in
+                *fallback*|*回退*) fallback="$conclusion" ;;
+                *"macOS arm64"*) arm64="$conclusion" ;;
+                *"macOS x86_64"*) x86="$conclusion" ;;
+                *"Cargo.lock"*) prepare="$conclusion" ;;
+                *)
+                  if [ "$conclusion" = "cancelled" ]; then
+                    other_cancelled=$((other_cancelled+1))
+                  fi
+                  ;;
+              esac
             done
-            echo "[${label}] success=${success}, skipped=${skipped}, cancelled=${cancelled}, failed=${failed}"
+
+            if [ "$prepare" = "missing" ] || [ "$x86" = "missing" ] || [ "$arm64" = "missing" ]; then
+              echo "::error::${label} 缺少关键 job（prepare=${prepare}, x86=${x86}, arm64=${arm64}）"
+              failed=1
+            fi
+
+            # prepare / x86 被取消仍按现有约定视为 cancelled（可重排/次数用尽容忍）
+            if [ "$prepare" = "cancelled" ] || [ "$x86" = "cancelled" ]; then
+              cancelled=$((cancelled+1))
+            fi
+
+            # arm64 主 job 与 fallback 配对判定
+            case "$arm64" in
+              success)
+                echo "  [${label}] arm64 主 job 成功（fallback=${fallback}）"
+                if [ "$fallback" = "cancelled" ]; then
+                  echo "::warning::${label} arm64 主 job 成功但 fallback 为 cancelled，按 cancelled 容忍"
+                  cancelled=$((cancelled+1))
+                fi
+                ;;
+              cancelled)
+                case "$fallback" in
+                  success)
+                    echo "  [${label}] arm64 主 job cancelled 且 fallback 成功 → 回退路径通过"
+                    ;;
+                  cancelled)
+                    echo "  [${label}] arm64 主 job cancelled 且 fallback 也 cancelled → 按 cancelled 容忍"
+                    cancelled=$((cancelled+1))
+                    ;;
+                  failure|timed_out|startup_failure|action_required)
+                    echo "::error::${label} arm64 主 job cancelled 但 fallback 真实失败（${fallback}）"
+                    failed=1
+                    ;;
+                  *)
+                    echo "::error::${label} arm64 主 job cancelled 但 fallback 状态异常（${fallback}）"
+                    failed=1
+                    ;;
+                esac
+                ;;
+              skipped)
+                echo "  [${label}] arm64 主 job skipped（fallback=${fallback}）"
+                case "$fallback" in
+                  cancelled) cancelled=$((cancelled+1)) ;;
+                  failure|timed_out|startup_failure|action_required)
+                    echo "::error::${label} arm64 主 job skipped 但 fallback 真实失败（${fallback}）"
+                    failed=1
+                    ;;
+                esac
+                ;;
+              *)
+                echo "::error::${label} arm64 主 job 异常: ${arm64}"
+                failed=1
+                ;;
+            esac
+
+            cancelled=$((cancelled + other_cancelled))
+            [ "$cancelled" -gt 0 ] && CLASSIFY_CANCELLED=1
+            echo "[${label}] success=${success}, skipped=${skipped}, cancelled=${cancelled}, failed=${failed}, arm64=${arm64}, fallback=${fallback}"
             [ "$failed" -eq 0 ]
           }
 
-          # 受控自检：验证分类逻辑对 cancelled/skipped 容忍、对 failure/timed_out 阻断
-          if ! printf 'sim_success|success\nsim_cancelled|cancelled\nsim_skipped|skipped\n' | classify_jobs "门禁自检-容忍场景"; then
-            echo "::error::门禁自检失败：cancelled/skipped 不应被判定为失败"
-            exit 1
-          fi
-          if printf 'sim_success|success\nsim_failure|failure\n' | classify_jobs "门禁自检-失败场景" >/dev/null 2>&1; then
-            echo "::error::门禁自检失败：failure 必须被判定为失败"
-            exit 1
-          fi
-          if printf 'sim_success|success\nsim_timeout|timed_out\n' | classify_jobs "门禁自检-超时场景" >/dev/null 2>&1; then
-            echo "::error::门禁自检失败：timed_out 必须被判定为失败"
-            exit 1
-          fi
-          echo "✅ 门禁判定自检通过：cancelled/skipped 容忍，failure/timed_out 阻断"
+          # 受控自检：覆盖 arm64 成功 / cancelled+fallback 成功 / 双 cancelled / failure / timed_out 等组合
+          selftest_jobs() {
+            printf '准备临时 Cargo.lock|%s\nmacOS x86_64 构建与测试 (macos-26-intel)|%s\nmacOS arm64 + iOS 构建与测试 (macos-26)|%s\nmacOS arm64 + iOS 回退交叉构建 (macos-26-intel fallback)|%s\n' "$1" "$2" "$3" "$4"
+          }
+          selftest_expect_ok() {
+            local label="$1" expect_cancelled="$2" input
+            input="$(selftest_jobs "$3" "$4" "$5" "$6")"
+            if ! classify_jobs "$label" <<< "$input"; then
+              echo "::error::门禁自检失败：${label} 不应被判定为失败"
+              exit 1
+            fi
+            if [ "$CLASSIFY_CANCELLED" -ne "$expect_cancelled" ]; then
+              echo "::error::门禁自检失败：${label} cancelled 标记应为 ${expect_cancelled}，实际 ${CLASSIFY_CANCELLED}"
+              exit 1
+            fi
+          }
+          selftest_expect_fail() {
+            local label="$1" input
+            input="$(selftest_jobs "$2" "$3" "$4" "$5")"
+            if classify_jobs "$label" <<< "$input" >/dev/null 2>&1; then
+              echo "::error::门禁自检失败：${label} 必须被判定为失败"
+              exit 1
+            fi
+          }
+
+          selftest_expect_ok "门禁自检-arm64原生成功" 0 success success success skipped
+          selftest_expect_ok "门禁自检-arm64取消但fallback成功" 0 success success cancelled success
+          selftest_expect_ok "门禁自检-arm64与fallback双取消" 1 success success cancelled cancelled
+          selftest_expect_ok "门禁自检-x86取消容忍" 1 success cancelled success skipped
+          selftest_expect_fail "门禁自检-arm64 failure" success success failure skipped
+          selftest_expect_fail "门禁自检-arm64 timed_out" success success timed_out skipped
+          selftest_expect_fail "门禁自检-fallback failure" success success cancelled failure
+          selftest_expect_fail "门禁自检-fallback timed_out" success success cancelled timed_out
+          selftest_expect_fail "门禁自检-arm64取消但fallback未执行" success success cancelled skipped
+          selftest_expect_fail "门禁自检-x86 failure" success failure success skipped
+          echo "✅ 门禁判定自检通过：arm64 成功或 fallback 成功均通过，双 cancelled 容忍，failure/timed_out/异常阻断"
 
           OVERALL_DEADLINE=$(( $(date +%s) + 17100 ))
           MAIN_CREATED_AT=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" --jq .created_at)
@@ -1028,8 +1122,8 @@ jobs:
               echo "::error::Apple 第 ${ATTEMPT}/3 次尝试存在真实失败（failure/timed_out），立即失败，不重排"
               exit 1
             fi
-            if grep -q '|cancelled$' "$JOBS_FILE"; then
-              echo "第 ${ATTEMPT}/3 次尝试存在 cancelled 且无 failure/timed_out；该次各 job 结论:"
+            if [ "${CLASSIFY_CANCELLED:-0}" -eq 1 ]; then
+              echo "第 ${ATTEMPT}/3 次尝试判定为 cancelled（无 failure/timed_out 且无成功路径）；该次各 job 结论:"
               cat "$JOBS_FILE"
               rm -f "$JOBS_FILE"
               if [ "$ATTEMPT" -lt 3 ]; then
@@ -1043,7 +1137,7 @@ jobs:
               fi
             else
               rm -f "$JOBS_FILE"
-              echo "✅ Apple lane 第 ${ATTEMPT}/3 次尝试无 failure/timed_out 且无 cancelled"
+              echo "✅ Apple lane 第 ${ATTEMPT}/3 次尝试通过（无真实失败，且 arm64 原生或 fallback 路径成功）"
               FINAL_RUN_ID="$RUN_ID"
               break
             fi
