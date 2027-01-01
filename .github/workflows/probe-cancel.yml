@@ -8,34 +8,35 @@ permissions:
   contents: read
 
 jobs:
-  fail-me:
-    runs-on: ubuntu-latest
+  queue-mac:
+    runs-on: macos-26
+    timeout-minutes: 5
     steps:
-      - run: exit 1
+      - run: echo queued
 
-  after-fail:
-    needs: fail-me
-    if: ${{ always() && needs.fail-me.result == 'failure' }}
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "after-fail ran ${{ needs.fail-me.result }}"
-
-  cancel-me:
-    runs-on: ubuntu-latest
-    timeout-minutes: 1
-    steps:
-      - run: sleep 240
-
-  after-cancel-always:
-    needs: cancel-me
+  after-queue-always:
+    needs: queue-mac
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
-      - run: echo "after-cancel-always ran ${{ needs.cancel-me.result }}"
+      - run: |
+          echo "after-queue-always ran"
+          echo "queue-mac result=${{ needs.queue-mac.result }}"
 
-  after-cancel-match:
-    needs: cancel-me
-    if: ${{ always() && needs.cancel-me.result == 'cancelled' }}
+  after-queue-match:
+    needs: queue-mac
+    if: ${{ always() && needs.queue-mac.result == 'cancelled' }}
     runs-on: ubuntu-latest
     steps:
-      - run: echo "after-cancel-match ran ${{ needs.cancel-me.result }}"
+      - run: |
+          echo "after-queue-match ran"
+          echo "queue-mac result=${{ needs.queue-mac.result }}"
+
+  after-queue-non-success:
+    needs: queue-mac
+    if: ${{ always() && needs.queue-mac.result != 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "after-queue-non-success ran"
+          echo "queue-mac result=${{ needs.queue-mac.result }}"
