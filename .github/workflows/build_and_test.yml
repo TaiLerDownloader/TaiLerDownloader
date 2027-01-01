@@ -679,9 +679,9 @@ jobs:
           export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
           cargo ndk --target arm64-v8a --platform 21 build --release --features android
           cp target/aarch64-linux-android/release/libTaiLerDownloader.so TaiLerDownloader_android_arm64.so
-          LLVM_STRIP=$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -type f -name llvm-strip | head -1)
-          if [ -z "$LLVM_STRIP" ] || [ ! -x "$LLVM_STRIP" ]; then
-            echo "::error::未找到 NDK llvm-strip"
+          LLVM_STRIP="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          if [ ! -x "$LLVM_STRIP" ]; then
+            echo "::error::未找到 NDK llvm-strip: $LLVM_STRIP"
             exit 1
           fi
           "$LLVM_STRIP" TaiLerDownloader_android_arm64.so
@@ -709,9 +709,9 @@ jobs:
           export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
           cargo ndk --target armeabi-v7a --platform 21 build --release --features android
           cp target/armv7-linux-androideabi/release/libTaiLerDownloader.so TaiLerDownloader_android_armv7.so
-          LLVM_STRIP=$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -type f -name llvm-strip | head -1)
-          if [ -z "$LLVM_STRIP" ] || [ ! -x "$LLVM_STRIP" ]; then
-            echo "::error::未找到 NDK llvm-strip"
+          LLVM_STRIP="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          if [ ! -x "$LLVM_STRIP" ]; then
+            echo "::error::未找到 NDK llvm-strip: $LLVM_STRIP"
             exit 1
           fi
           "$LLVM_STRIP" TaiLerDownloader_android_armv7.so
