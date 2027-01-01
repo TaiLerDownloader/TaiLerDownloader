@@ -504,44 +504,13 @@ jobs:
             aarch64-linux-android
             armv7-linux-androideabi
 
-      - name: 🔧 安装系统依赖 (CMake/Clang/LLVM/jq/unzip/QEMU+amd64 运行库)
+      - name: 🔧 安装系统依赖 (CMake/Clang/LLVM/lld/libclang/jq/unzip)
         run: |
           set -euo pipefail
-          # arm64 镜像默认源是 ports.ubuntu.com（无 amd64 包）；把 arm64 源限定为 arm64，
-          # 另加官方 archive/security 的 amd64 源，用于安装 qemu-x86_64 运行 NDK/OHOS x86_64 工具链所需运行库。
-          sudo python3 - <<'PY'
-          from pathlib import Path
-          p = Path('/etc/apt/sources.list.d/ubuntu.sources')
-          if p.exists():
-              blocks = p.read_text().strip().split('\n\n')
-              out = []
-              for b in blocks:
-                  if 'ports.ubuntu.com' in b and 'Architectures:' not in b:
-                      b = b + '\nArchitectures: arm64'
-                  out.append(b)
-              p.write_text('\n\n'.join(out) + '\n')
-          PY
-          sudo tee /etc/apt/sources.list.d/ubuntu-amd64.sources >/dev/null <<'EOF'
-          Types: deb
-          URIs: http://archive.ubuntu.com/ubuntu
-          Suites: noble noble-updates noble-backports
-          Components: main universe
-          Architectures: amd64
-          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
-
-          Types: deb
-          URIs: http://security.ubuntu.com/ubuntu
-          Suites: noble-security
-          Components: main universe
-          Architectures: amd64
-          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
-          EOF
-          sudo dpkg --add-architecture amd64
+          # Android arm 目标使用 arm64 宿主原生 clang/LLVM 交叉编译（配合 NDK sysroot），
+          # 不使用容器或 qemu 等模拟层。
           sudo apt-get update
-          sudo apt-get install -y binutils cmake clang llvm jq unzip qemu-user-static binfmt-support
-          # Android NDK r30 与 OpenHarmony SDK 的 Linux LLVM 工具链只有 linux-x86_64 版本，
-          # 在 arm64 host 上通过 qemu-x86_64 运行，需要对应的 x86_64 运行库。
-          sudo apt-get install -y libc6:amd64 libgcc-s1:amd64 libstdc++6:amd64 zlib1g:amd64 libtinfo6:amd64
+          sudo apt-get install -y binutils cmake clang llvm lld libclang-dev jq unzip
 
       - name: 📦 缓存 Cargo (Linux arm64)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -619,32 +588,15 @@ jobs:
           if-no-files-found: error
 
 
-      - name: 📱 安装 cargo-ndk
-        run: |
-          set -euo pipefail
-          cargo install cargo-ndk --version 4.1.2
-
-      - name: 📱 安装 Android NDK (arm64 host 经 qemu 运行 x86_64 工具链)
+      - name: 📱 准备 Android NDK sysroot 与宿主原生 clang/LLVM 交叉工具链 (arm64 host)
         run: |
           set -euo pipefail
           # GitHub ubuntu-24.04-arm 镜像未预装 Android SDK/NDK；NDK r30 只提供 linux-x86_64 主机工具链，
-          # 通过 qemu-user-static + binfmt 在 arm64 host 上执行 NDK 编译器/链接器，交叉编译 arm64/armv7 目标。
-          if [ ! -d /proc/sys/fs/binfmt_misc ] || [ ! -e /proc/sys/fs/binfmt_misc/register ]; then
-            sudo mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc || echo "⚠️ binfmt_misc 挂载失败"
-          fi
-          if [ ! -e /proc/sys/fs/binfmt_misc/qemu-x86_64 ]; then
-            sudo update-binfmts --enable qemu-x86_64 || echo "⚠️ update-binfmts 启用失败，尝试 systemd-binfmt"
-          fi
-          if [ ! -e /proc/sys/fs/binfmt_misc/qemu-x86_64 ]; then
-            sudo systemctl restart systemd-binfmt || echo "⚠️ systemd-binfmt 重启失败"
-          fi
-          if [ ! -e /proc/sys/fs/binfmt_misc/qemu-x86_64 ]; then
-            echo "::error::qemu-x86_64 binfmt 未启用，无法在 arm64 host 运行 NDK 工具链"
-            ls -la /proc/sys/fs/binfmt_misc || :
-            exit 1
-          fi
+          # 无法在 arm64 宿主上直接执行，也不能用容器/qemu 模拟。
+          # 这里只取 NDK 里的 sysroot / 头文件 / 库与运行时库，编译器/链接器/archiver/strip 全部使用
+          # 宿主原生安装的 clang/LLVM/lld（在 arm64 上原生产物直接运行）。
           NDK_DIR="$HOME/android-ndk/${ANDROID_NDK_VERSION}"
-          if [ ! -x "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]; then
+          if [ ! -f "$NDK_DIR/source.properties" ]; then
             mkdir -p "$HOME/android-ndk"
             curl -fL --retry 3 --retry-delay 5 -o /tmp/android-ndk-r30-linux.zip \
               https://dl.google.com/android/repository/android-ndk-r30-linux.zip
@@ -660,31 +612,142 @@ jobs:
             rm -rf "$NDK_DIR"
             mv "$NDK_EXTRACTED" "$NDK_DIR"
           fi
-          echo "Android NDK: $NDK_DIR"
-          "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version
-          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
+
+          NDK_PREBUILT="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64"
+          NDK_SYSROOT="$NDK_PREBUILT/sysroot"
+          NDK_RES_DIR=$(find "$NDK_PREBUILT/lib/clang" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1 || true)
+          if [ ! -d "$NDK_SYSROOT" ] || [ -z "$NDK_RES_DIR" ]; then
+            echo "::error::Android NDK 目录不完整: $NDK_DIR"
+            exit 1
+          fi
+
+          HOST_CLANG=$(readlink -f "$(command -v clang)")
+          LLVM_BIN_DIR="$(dirname "$HOST_CLANG")"
+          LLVM_LIB_DIR="$(dirname "$LLVM_BIN_DIR")/lib"
+          HOST_CLANGXX="$LLVM_BIN_DIR/clang++"
+          if [ ! -x "$HOST_CLANGXX" ]; then
+            HOST_CLANGXX="$(command -v clang++ || true)"
+          fi
+          resolve_llvm_tool() {
+            local name="$1" found=""
+            if [ -x "$LLVM_BIN_DIR/$name" ]; then
+              found="$LLVM_BIN_DIR/$name"
+            elif command -v "$name" >/dev/null 2>&1; then
+              found="$(command -v "$name")"
+            else
+              found=$(find /usr/lib/llvm-* -maxdepth 2 -name "$name" 2>/dev/null | sort -V | tail -1 || true)
+            fi
+            [ -n "$found" ] && [ -x "$found" ] || { echo "::error::未找到宿主 LLVM 工具: $name" >&2; return 1; }
+            echo "$found"
+          }
+          LLD_BIN=$(resolve_llvm_tool ld.lld)
+          LLVM_AR=$(resolve_llvm_tool llvm-ar)
+          LLVM_RANLIB=$(resolve_llvm_tool llvm-ranlib)
+          LLVM_STRIP=$(resolve_llvm_tool llvm-strip)
+          LLVM_NM=$(resolve_llvm_tool llvm-nm)
+          LLVM_OBJCOPY=$(resolve_llvm_tool llvm-objcopy)
+          if [ ! -x "$HOST_CLANGXX" ]; then
+            echo "::error::未找到宿主 clang++: $HOST_CLANGXX"
+            exit 1
+          fi
+
+          # 合并 resource-dir：宿主 clang 自带内置头文件 + NDK 的 Android 运行时库（builtins/crt 等）。
+          HOST_RES_DIR="$("$HOST_CLANG" -print-resource-dir)"
+          TC_DIR="$HOME/android-native-tc"
+          mkdir -p "$TC_DIR/bin" "$TC_DIR/resource-dir/lib"
+          ln -sfn "$HOST_RES_DIR/include" "$TC_DIR/resource-dir/include"
+          ln -sfn "$NDK_RES_DIR/lib/linux" "$TC_DIR/resource-dir/lib/linux"
+
+          # 影子 NDK 目录：让 NDK 的 android.toolchain.cmake（btls-sys/BoringSSL CMake 构建使用）
+          # 在 arm64 宿主上解析到宿主原生的 clang/LLVM 工具，而不是 NDK 内的 x86_64 二进制。
+          SHADOW_NDK="$HOME/android-native-ndk"
+          SHADOW_PREBUILT="$SHADOW_NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          mkdir -p "$SHADOW_PREBUILT/bin"
+          ln -sfn "$NDK_DIR/source.properties" "$SHADOW_NDK/source.properties"
+          ln -sfn "$NDK_DIR/build" "$SHADOW_NDK/build"
+          ln -sfn "$NDK_SYSROOT" "$SHADOW_PREBUILT/sysroot"
+          ln -sfn "$NDK_PREBUILT/include" "$SHADOW_PREBUILT/include"
+          ln -sfn "$NDK_PREBUILT/lib" "$SHADOW_PREBUILT/lib"
+          cat > "$SHADOW_PREBUILT/bin/clang" <<EOF
+          #!/bin/sh
+          exec "$HOST_CLANG" -Qunused-arguments --sysroot="$NDK_SYSROOT" -resource-dir="$TC_DIR/resource-dir" -fuse-ld="$LLD_BIN" "\$@"
+          EOF
+          cat > "$SHADOW_PREBUILT/bin/clang++" <<EOF
+          #!/bin/sh
+          exec "$HOST_CLANGXX" -Qunused-arguments --sysroot="$NDK_SYSROOT" -resource-dir="$TC_DIR/resource-dir" -fuse-ld="$LLD_BIN" -stdlib=libc++ "\$@"
+          EOF
+          chmod +x "$SHADOW_PREBUILT/bin/clang" "$SHADOW_PREBUILT/bin/clang++"
+          ln -sfn "$LLVM_AR" "$SHADOW_PREBUILT/bin/llvm-ar"
+          ln -sfn "$LLVM_RANLIB" "$SHADOW_PREBUILT/bin/llvm-ranlib"
+          ln -sfn "$LLVM_STRIP" "$SHADOW_PREBUILT/bin/llvm-strip"
+          ln -sfn "$LLVM_NM" "$SHADOW_PREBUILT/bin/llvm-nm"
+          ln -sfn "$LLVM_OBJCOPY" "$SHADOW_PREBUILT/bin/llvm-objcopy"
+
+          # 每个 Android 目标一套 NDK 命名的 clang wrapper（显式 --target/--sysroot，供 cc-rs 与 rustc 链接器使用），
+          # 以及对应的 CMake toolchain 文件（供 btls-sys/BoringSSL 的 CMake 构建使用，不执行 NDK 内 x86_64 工具）。
+          for spec in "arm64-v8a aarch64 aarch64-linux-android21" "armeabi-v7a armv7-a armv7a-linux-androideabi21"; do
+            set -- $spec
+            ANDROID_ABI_NAME="$1"
+            CMAKE_PROCESSOR="$2"
+            CLANG_TRIPLE="$3"
+            cat > "$TC_DIR/bin/${CLANG_TRIPLE}-clang" <<EOF
+          #!/bin/sh
+          exec "$HOST_CLANG" -Qunused-arguments --target=$CLANG_TRIPLE --sysroot="$NDK_SYSROOT" -resource-dir="$TC_DIR/resource-dir" -fuse-ld="$LLD_BIN" "\$@"
+          EOF
+            cat > "$TC_DIR/bin/${CLANG_TRIPLE}-clang++" <<EOF
+          #!/bin/sh
+          exec "$HOST_CLANGXX" -Qunused-arguments --target=$CLANG_TRIPLE --sysroot="$NDK_SYSROOT" -resource-dir="$TC_DIR/resource-dir" -fuse-ld="$LLD_BIN" -stdlib=libc++ "\$@"
+          EOF
+            chmod +x "$TC_DIR/bin/${CLANG_TRIPLE}-clang" "$TC_DIR/bin/${CLANG_TRIPLE}-clang++"
+            cat > "$TC_DIR/android-${ANDROID_ABI_NAME}.cmake" <<EOF
+          set(CMAKE_SYSTEM_NAME Android)
+          set(CMAKE_SYSTEM_VERSION 21)
+          set(CMAKE_SYSTEM_PROCESSOR $CMAKE_PROCESSOR)
+          set(CMAKE_C_COMPILER "$TC_DIR/bin/${CLANG_TRIPLE}-clang")
+          set(CMAKE_CXX_COMPILER "$TC_DIR/bin/${CLANG_TRIPLE}-clang++")
+          set(CMAKE_ASM_COMPILER "$TC_DIR/bin/${CLANG_TRIPLE}-clang")
+          set(CMAKE_AR "$LLVM_AR" CACHE FILEPATH "")
+          set(CMAKE_RANLIB "$LLVM_RANLIB" CACHE FILEPATH "")
+          set(CMAKE_STRIP "$LLVM_STRIP" CACHE FILEPATH "")
+          EOF
+          done
+
+          echo "Host: $(uname -m)"
+          "$HOST_CLANG" --version | head -2
+          "$LLD_BIN" --version | head -1
+          echo "Android NDK sysroot: $NDK_SYSROOT"
+          echo "Native toolchain: $TC_DIR"
+          {
+            echo "ANDROID_NDK_HOME=$SHADOW_NDK"
+            echo "ANDROID_NDK_ROOT=$SHADOW_NDK"
+            echo "ANDROID_NDK_SYSROOT=$NDK_SYSROOT"
+            echo "ANDROID_NATIVE_TC=$TC_DIR"
+            echo "ANDROID_NATIVE_RESOURCE_DIR=$TC_DIR/resource-dir"
+            echo "LLVM_BIN_DIR=$LLVM_BIN_DIR"
+            echo "LLVM_LIB_DIR=$LLVM_LIB_DIR"
+            echo "LLVM_STRIP_BIN=$LLVM_STRIP"
+            echo "LIBCLANG_PATH=$LLVM_LIB_DIR"
+          } >> "$GITHUB_ENV"
 
       # ── Android arm64-v8a ──
       - name: 📱 构建并校验 Android arm64-v8a
-        env:
-          BINDGEN_EXTRA_CLANG_ARGS_aarch64-linux-android: "--target=aarch64-linux-android21"
         run: |
           set -euo pipefail
-          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$HOME/android-ndk/${ANDROID_NDK_VERSION}}"
-          if [ ! -d "$ANDROID_NDK_HOME" ]; then
-            echo "::error::未找到固定版本 Android NDK ${ANDROID_NDK_VERSION}: $ANDROID_NDK_HOME"
-            exit 1
-          fi
-          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
-          cargo ndk --target arm64-v8a --platform 21 build --release --features android
+          TC_DIR="${ANDROID_NATIVE_TC:-$HOME/android-native-tc}"
+          SYSROOT="${ANDROID_NDK_SYSROOT:-$HOME/android-ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/sysroot}"
+          RES_DIR="${ANDROID_NATIVE_RESOURCE_DIR:-$TC_DIR/resource-dir}"
+          export CC_aarch64_linux_android="$TC_DIR/bin/aarch64-linux-android21-clang"
+          export CXX_aarch64_linux_android="$TC_DIR/bin/aarch64-linux-android21-clang++"
+          export AR_aarch64_linux_android="$LLVM_BIN_DIR/llvm-ar"
+          export RANLIB_aarch64_linux_android="$LLVM_BIN_DIR/llvm-ranlib"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$AR_aarch64_linux_android"
+          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--target=aarch64-linux-android21 --sysroot=$SYSROOT -resource-dir=$RES_DIR"
+          export CMAKE_TOOLCHAIN_FILE="$TC_DIR/android-arm64-v8a.cmake"
+          export LD_LIBRARY_PATH="${LLVM_LIB_DIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          cargo build --release --target aarch64-linux-android --features android
           cp target/aarch64-linux-android/release/libTaiLerDownloader.so TaiLerDownloader_android_arm64.so
-          LLVM_STRIP="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
-          if [ ! -x "$LLVM_STRIP" ]; then
-            echo "::error::未找到 NDK llvm-strip: $LLVM_STRIP"
-            exit 1
-          fi
-          "$LLVM_STRIP" TaiLerDownloader_android_arm64.so
+          "$LLVM_STRIP_BIN" TaiLerDownloader_android_arm64.so
           bash scripts/validate_artifact.sh --kind elf --arch arm64 --require-jni --file TaiLerDownloader_android_arm64.so
 
       - name: 📤 上传 Android arm64-v8a 产物
@@ -697,24 +760,23 @@ jobs:
 
       # ── Android armeabi-v7a ──
       - name: 📱 构建并校验 Android armeabi-v7a
-        env:
-          BINDGEN_EXTRA_CLANG_ARGS_armv7-linux-androideabi: "--target=armv7a-linux-androideabi21"
         run: |
           set -euo pipefail
-          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$HOME/android-ndk/${ANDROID_NDK_VERSION}}"
-          if [ ! -d "$ANDROID_NDK_HOME" ]; then
-            echo "::error::未找到固定版本 Android NDK ${ANDROID_NDK_VERSION}: $ANDROID_NDK_HOME"
-            exit 1
-          fi
-          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
-          cargo ndk --target armeabi-v7a --platform 21 build --release --features android
+          TC_DIR="${ANDROID_NATIVE_TC:-$HOME/android-native-tc}"
+          SYSROOT="${ANDROID_NDK_SYSROOT:-$HOME/android-ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/sysroot}"
+          RES_DIR="${ANDROID_NATIVE_RESOURCE_DIR:-$TC_DIR/resource-dir}"
+          export CC_armv7_linux_androideabi="$TC_DIR/bin/armv7a-linux-androideabi21-clang"
+          export CXX_armv7_linux_androideabi="$TC_DIR/bin/armv7a-linux-androideabi21-clang++"
+          export AR_armv7_linux_androideabi="$LLVM_BIN_DIR/llvm-ar"
+          export RANLIB_armv7_linux_androideabi="$LLVM_BIN_DIR/llvm-ranlib"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$CC_armv7_linux_androideabi"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_AR="$AR_armv7_linux_androideabi"
+          export BINDGEN_EXTRA_CLANG_ARGS_armv7_linux_androideabi="--target=armv7a-linux-androideabi21 --sysroot=$SYSROOT -resource-dir=$RES_DIR"
+          export CMAKE_TOOLCHAIN_FILE="$TC_DIR/android-armeabi-v7a.cmake"
+          export LD_LIBRARY_PATH="${LLVM_LIB_DIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          cargo build --release --target armv7-linux-androideabi --features android
           cp target/armv7-linux-androideabi/release/libTaiLerDownloader.so TaiLerDownloader_android_armv7.so
-          LLVM_STRIP="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
-          if [ ! -x "$LLVM_STRIP" ]; then
-            echo "::error::未找到 NDK llvm-strip: $LLVM_STRIP"
-            exit 1
-          fi
-          "$LLVM_STRIP" TaiLerDownloader_android_armv7.so
+          "$LLVM_STRIP_BIN" TaiLerDownloader_android_armv7.so
           bash scripts/validate_artifact.sh --kind elf --arch armv7 --require-jni --file TaiLerDownloader_android_armv7.so
 
       - name: 📤 上传 Android armeabi-v7a 产物
