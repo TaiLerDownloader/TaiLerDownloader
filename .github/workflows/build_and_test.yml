@@ -893,10 +893,11 @@ jobs:
     if: ${{ needs.resolve-deps.result == 'success' }}
     runs-on: ubuntu-latest
     name: Apple lane 门禁 (cancelled 自动重排 / failure 阻断)
-    # 时间预算：单次尝试最坏 15m arm64 排队被 cancelled + 60m Intel fallback 交叉构建 = 75m；
-    # 3 次尝试 225m；轮询上限 285m，job timeout 300m，覆盖「15m 排队 + 一次 Intel 构建」，
-    # 且低于 GitHub 6 小时 job 上限。
-    timeout-minutes: 300
+    # 时间预算：单次尝试最坏 15m arm64 排队被 cancelled/abandoned + 75m 原生 job 超时 = 90m
+    # （或 15m 排队 + 60m Intel fallback = 75m，均不超过 90m）；3 次尝试 270m；
+    # 叠加每次准备与轮询开销，轮询上限 345m，job timeout 360m（GitHub 6 小时硬上限），
+    # 覆盖「3 次 ×（15m 排队 + 原生 job 超时）」，不让 gate 自身先超时。
+    timeout-minutes: 360
     permissions:
       contents: read
       actions: write
@@ -918,6 +919,10 @@ jobs:
             local failed=0 cancelled=0 success=0 skipped=0 other_cancelled=0 name conclusion
             local prepare="missing" x86="missing" arm64="missing" fallback="missing"
             CLASSIFY_CANCELLED=0
+            CLASSIFY_NATIVE_OK=0
+            CLASSIFY_FALLBACK_OK=0
+            CLASSIFY_ARM64="missing"
+            CLASSIFY_FALLBACK="missing"
             while IFS='|' read -r name conclusion; do
               [ -n "${name:-}" ] || continue
               echo "  [${label}] ${name}: ${conclusion}"
@@ -945,30 +950,42 @@ jobs:
                   ;;
               esac
             done
+            CLASSIFY_ARM64="$arm64"
+            CLASSIFY_FALLBACK="$fallback"
 
             if [ "$prepare" = "missing" ] || [ "$x86" = "missing" ] || [ "$arm64" = "missing" ]; then
               echo "::error::${label} 缺少关键 job（prepare=${prepare}, x86=${x86}, arm64=${arm64}）"
               failed=1
             fi
 
-            # prepare / x86 被取消仍按现有约定视为 cancelled（可重排/次数用尽容忍）
+            # prepare / x86 被取消仍按现有约定视为 cancelled（可重排/次数用尽按兜底规则）
             if [ "$prepare" = "cancelled" ] || [ "$x86" = "cancelled" ]; then
               cancelled=$((cancelled+1))
             fi
 
-            # arm64 主 job 与 fallback 配对判定
+            # arm64 主 job 与 fallback 配对判定：
+            # 原生成功才算原生通过；fallback 成功仅记录产物可用，不提前结束重排
             case "$arm64" in
               success)
+                CLASSIFY_NATIVE_OK=1
                 echo "  [${label}] arm64 主 job 成功（fallback=${fallback}）"
-                if [ "$fallback" = "cancelled" ]; then
-                  echo "::warning::${label} arm64 主 job 成功但 fallback 为 cancelled，按 cancelled 容忍"
-                  cancelled=$((cancelled+1))
-                fi
+                case "$fallback" in
+                  cancelled)
+                    echo "::warning::${label} arm64 主 job 成功但 fallback 为 cancelled，按 cancelled 容忍"
+                    cancelled=$((cancelled+1))
+                    ;;
+                  failure|timed_out|startup_failure|action_required)
+                    echo "::error::${label} arm64 主 job 成功但 fallback 真实失败（${fallback}）"
+                    failed=1
+                    ;;
+                esac
                 ;;
               cancelled)
                 case "$fallback" in
                   success)
-                    echo "  [${label}] arm64 主 job cancelled 且 fallback 成功 → 回退路径通过"
+                    CLASSIFY_FALLBACK_OK=1
+                    echo "  [${label}] arm64 主 job cancelled/abandoned，fallback 成功产出产物（仅保底，仍需继续重排原生）"
+                    cancelled=$((cancelled+1))
                     ;;
                   cancelled)
                     echo "  [${label}] arm64 主 job cancelled 且 fallback 也 cancelled → 按 cancelled 容忍"
@@ -985,9 +1002,10 @@ jobs:
                 esac
                 ;;
               skipped)
-                echo "  [${label}] arm64 主 job skipped（fallback=${fallback}）"
+                echo "  [${label}] arm64 主 job skipped（fallback=${fallback}）→ 原生未成功，按 cancelled 处理"
+                cancelled=$((cancelled+1))
                 case "$fallback" in
-                  cancelled) cancelled=$((cancelled+1)) ;;
+                  success) CLASSIFY_FALLBACK_OK=1 ;;
                   failure|timed_out|startup_failure|action_required)
                     echo "::error::${label} arm64 主 job skipped 但 fallback 真实失败（${fallback}）"
                     failed=1
@@ -1002,23 +1020,27 @@ jobs:
 
             cancelled=$((cancelled + other_cancelled))
             [ "$cancelled" -gt 0 ] && CLASSIFY_CANCELLED=1
-            echo "[${label}] success=${success}, skipped=${skipped}, cancelled=${cancelled}, failed=${failed}, arm64=${arm64}, fallback=${fallback}"
+            echo "[${label}] success=${success}, skipped=${skipped}, cancelled=${cancelled}, failed=${failed}, arm64=${arm64}, fallback=${fallback}, native_ok=${CLASSIFY_NATIVE_OK}, fallback_ok=${CLASSIFY_FALLBACK_OK}"
             [ "$failed" -eq 0 ]
           }
 
-          # 受控自检：覆盖 arm64 成功 / cancelled+fallback 成功 / 双 cancelled / failure / timed_out 等组合
+          # 受控自检：覆盖原生成功 / arm64 cancelled+fallback 成功（仍需重排）/ 双 cancelled / failure / timed_out 等组合
           selftest_jobs() {
             printf '准备临时 Cargo.lock|%s\nmacOS x86_64 构建与测试 (macos-26-intel)|%s\nmacOS arm64 + iOS 构建与测试 (macos-26)|%s\nmacOS arm64 + iOS 回退交叉构建 (macos-26-intel fallback)|%s\n' "$1" "$2" "$3" "$4"
           }
           selftest_expect_ok() {
-            local label="$1" expect_cancelled="$2" input
-            input="$(selftest_jobs "$3" "$4" "$5" "$6")"
+            local label="$1" expect_cancelled="$2" expect_native="$3" expect_fallback="$4" input
+            input="$(selftest_jobs "$5" "$6" "$7" "$8")"
             if ! classify_jobs "$label" <<< "$input"; then
               echo "::error::门禁自检失败：${label} 不应被判定为失败"
               exit 1
             fi
             if [ "$CLASSIFY_CANCELLED" -ne "$expect_cancelled" ]; then
               echo "::error::门禁自检失败：${label} cancelled 标记应为 ${expect_cancelled}，实际 ${CLASSIFY_CANCELLED}"
+              exit 1
+            fi
+            if [ "$CLASSIFY_NATIVE_OK" -ne "$expect_native" ] || [ "$CLASSIFY_FALLBACK_OK" -ne "$expect_fallback" ]; then
+              echo "::error::门禁自检失败：${label} native_ok/fallback_ok 应为 ${expect_native}/${expect_fallback}，实际 ${CLASSIFY_NATIVE_OK}/${CLASSIFY_FALLBACK_OK}"
               exit 1
             fi
           }
@@ -1031,13 +1053,14 @@ jobs:
             fi
           }
 
-          selftest_expect_ok "门禁自检-arm64原生成功" 0 success success success skipped
-          selftest_expect_ok "门禁自检-arm64取消但fallback成功" 0 success success cancelled success
-          selftest_expect_ok "门禁自检-arm64 abandoned但fallback成功" 0 success success abandoned success
-          selftest_expect_ok "门禁自检-arm64与fallback双取消" 1 success success cancelled cancelled
-          selftest_expect_ok "门禁自检-arm64 abandoned且fallback取消" 1 success success abandoned cancelled
-          selftest_expect_ok "门禁自检-arm64取消且fallback abandoned" 1 success success cancelled abandoned
-          selftest_expect_ok "门禁自检-x86取消容忍" 1 success cancelled success skipped
+          selftest_expect_ok "门禁自检-arm64原生成功" 0 1 0 success success success skipped
+          selftest_expect_ok "门禁自检-arm64取消但fallback成功需继续重排" 1 0 1 success success cancelled success
+          selftest_expect_ok "门禁自检-arm64 abandoned但fallback成功需继续重排" 1 0 1 success success abandoned success
+          selftest_expect_ok "门禁自检-arm64与fallback双取消" 1 0 0 success success cancelled cancelled
+          selftest_expect_ok "门禁自检-arm64 abandoned且fallback取消" 1 0 0 success success abandoned cancelled
+          selftest_expect_ok "门禁自检-arm64取消且fallback abandoned" 1 0 0 success success cancelled abandoned
+          selftest_expect_ok "门禁自检-x86取消容忍" 1 1 0 success cancelled success skipped
+          selftest_expect_ok "门禁自检-arm64成功且fallback异常cancelled" 1 1 0 success success success cancelled
           selftest_expect_fail "门禁自检-arm64 failure" success success failure skipped
           selftest_expect_fail "门禁自检-arm64 timed_out" success success timed_out skipped
           selftest_expect_fail "门禁自检-fallback failure" success success cancelled failure
@@ -1045,11 +1068,13 @@ jobs:
           selftest_expect_fail "门禁自检-fallback abandoned+arm64 failure" success success failure abandoned
           selftest_expect_fail "门禁自检-arm64取消但fallback未执行" success success cancelled skipped
           selftest_expect_fail "门禁自检-x86 failure" success failure success skipped
-          echo "✅ 门禁判定自检通过：arm64 成功或 fallback 成功均通过，双 cancelled 容忍，failure/timed_out/异常阻断"
+          echo "✅ 门禁判定自检通过：仅原生成功才直接通过，fallback 成功仅记录产物并继续重排，双 cancelled 容忍，failure/timed_out/异常阻断"
 
-          OVERALL_DEADLINE=$(( $(date +%s) + 17100 ))
+          OVERALL_DEADLINE=$(( $(date +%s) + 20700 ))
           MAIN_CREATED_AT=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" --jq .created_at)
           FINAL_RUN_ID=""
+          NATIVE_RUN_ID=""
+          FALLBACK_RUN_ID=""
           ATTEMPT=1
 
           while [ "$ATTEMPT" -le 3 ]; do
@@ -1111,7 +1136,7 @@ jobs:
               STATUS=$(gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" --json status --jq .status)
               [ "$STATUS" = "completed" ] && break
               if [ "$(date +%s)" -ge "$OVERALL_DEADLINE" ]; then
-                echo "::error::等待 Apple 第 ${ATTEMPT}/3 次尝试完成超时（总等待预算 285 分钟已用尽）"
+                echo "::error::等待 Apple 第 ${ATTEMPT}/3 次尝试完成超时（总等待预算 345 分钟已用尽）"
                 exit 1
               fi
               sleep 20
@@ -1132,30 +1157,122 @@ jobs:
               echo "::error::Apple 第 ${ATTEMPT}/3 次尝试存在真实失败（failure/timed_out），立即失败，不重排"
               exit 1
             fi
+            if [ "${CLASSIFY_NATIVE_OK:-0}" -eq 1 ]; then
+              NATIVE_RUN_ID="$RUN_ID"
+            fi
+            if [ "${CLASSIFY_FALLBACK_OK:-0}" -eq 1 ]; then
+              FALLBACK_RUN_ID="$RUN_ID"
+            fi
+
+            if [ "${CLASSIFY_NATIVE_OK:-0}" -eq 1 ] && [ "${CLASSIFY_CANCELLED:-0}" -eq 0 ]; then
+              rm -f "$JOBS_FILE"
+              echo "✅ Apple lane 第 ${ATTEMPT}/3 次尝试通过：arm64 原生 job 成功，且无 failure/timed_out/cancelled"
+              FINAL_RUN_ID="$NATIVE_RUN_ID"
+              break
+            fi
+
             if [ "${CLASSIFY_CANCELLED:-0}" -eq 1 ]; then
-              echo "第 ${ATTEMPT}/3 次尝试判定为 cancelled（无 failure/timed_out 且无成功路径）；该次各 job 结论:"
+              echo "第 ${ATTEMPT}/3 次尝试判定为 cancelled（无 failure/timed_out）；arm64=${CLASSIFY_ARM64}, fallback=${CLASSIFY_FALLBACK}；该次各 job 结论:"
               cat "$JOBS_FILE"
               rm -f "$JOBS_FILE"
               if [ "$ATTEMPT" -lt 3 ]; then
-                echo "第 ${ATTEMPT}/3 次尝试仅 cancelled，无真实失败，准备自动重排为第 $((ATTEMPT+1))/3 次"
+                if [ "${CLASSIFY_NATIVE_OK:-0}" -eq 0 ] && [ "${CLASSIFY_FALLBACK_OK:-0}" -eq 1 ]; then
+                  echo "第 ${ATTEMPT}/3 次尝试：回退已成功产出产物，但 arm64 原生未成功；按规则不提前判定通过，继续重排为第 $((ATTEMPT+1))/3 次"
+                else
+                  echo "第 ${ATTEMPT}/3 次尝试仅 cancelled，无真实失败，准备自动重排为第 $((ATTEMPT+1))/3 次"
+                fi
                 ATTEMPT=$((ATTEMPT+1))
                 continue
               else
-                echo "::warning::Apple lane 第 3/3 次尝试仍有 cancelled（runner 容量/排队超时）且无真实失败，次数用尽，按约定容忍放行"
-                FINAL_RUN_ID="$RUN_ID"
-                break
+                if [ -n "$NATIVE_RUN_ID" ]; then
+                  echo "::warning::Apple lane 3 次尝试用尽，arm64 原生曾在 run ${NATIVE_RUN_ID} 成功，采用该 run 的原生产物"
+                  FINAL_RUN_ID="$NATIVE_RUN_ID"
+                  break
+                fi
+                if [ -n "$FALLBACK_RUN_ID" ]; then
+                  echo "::warning::Apple lane 3 次尝试用尽仍未获得 arm64 原生 runner，采用回退产物 run ${FALLBACK_RUN_ID}"
+                  FINAL_RUN_ID="$FALLBACK_RUN_ID"
+                  break
+                fi
+                echo "::error::Apple lane 3 次尝试用尽，既未获得 arm64 原生成功也无可用回退产物，显式失败"
+                exit 1
               fi
-            else
-              rm -f "$JOBS_FILE"
-              echo "✅ Apple lane 第 ${ATTEMPT}/3 次尝试通过（无真实失败，且 arm64 原生或 fallback 路径成功）"
-              FINAL_RUN_ID="$RUN_ID"
-              break
             fi
+
+            rm -f "$JOBS_FILE"
+            echo "::error::Apple lane 第 ${ATTEMPT}/3 次尝试未获得 arm64 原生成功且不满足 cancelled 重排条件（arm64=${CLASSIFY_ARM64}, fallback=${CLASSIFY_FALLBACK}），显式失败"
+            exit 1
           done
 
           [ -n "$FINAL_RUN_ID" ] || { echo "::error::Apple lane 未得到最终尝试 run"; exit 1; }
-          echo "最终 Apple run: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${FINAL_RUN_ID}"
+          echo "最终 Apple 产物来源 run: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${FINAL_RUN_ID}"
           echo "run-id=${FINAL_RUN_ID}" >> "$GITHUB_OUTPUT"
+
+      - name: 📥 下载最终 Apple 产物（原生或回退）
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPLE_RUN_ID: ${{ steps.wait_apple.outputs.run-id }}
+        run: |
+          set -euo pipefail
+          [ -n "${APPLE_RUN_ID:-}" ] || { echo "::error::缺少最终 Apple run id，无法下载 Apple 产物"; exit 1; }
+          APPLE_ARTIFACTS=(
+            TaiLerDownloader_arm64.dylib
+            TaiLerDownloader_ios_arm64_device.dylib
+            TaiLerDownloader_ios_arm64_simulator.dylib
+          )
+          echo "从 Apple run ${APPLE_RUN_ID} 下载产物到主工作流"
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${APPLE_RUN_ID}/artifacts?per_page=100" --paginate \
+            --jq '.artifacts[] | select(.expired | not) | .name' > apple-run-artifacts.txt
+          for name in "${APPLE_ARTIFACTS[@]}"; do
+            if ! grep -Fxq "$name" apple-run-artifacts.txt; then
+              echo "::error::Apple run ${APPLE_RUN_ID} 中不存在未过期 artifact ${name}"
+              cat apple-run-artifacts.txt
+              exit 1
+            fi
+          done
+          rm -rf apple-artifacts
+          mkdir -p apple-artifacts
+          for name in "${APPLE_ARTIFACTS[@]}"; do
+            dest="apple-artifacts/${name}"
+            mkdir -p "$dest"
+            gh run download "$APPLE_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$name" --dir "$dest"
+            if [ ! -f "${dest}/${name}" ] && [ -f "${dest}/${name}/${name}" ]; then
+              mv "${dest}/${name}/${name}" "${dest}/__moved__.dylib"
+              rm -rf "${dest}/${name}"
+              mv "${dest}/__moved__.dylib" "${dest}/${name}"
+            fi
+            if [ ! -s "${dest}/${name}" ]; then
+              echo "::error::下载 artifact ${name} 后未找到有效文件 ${dest}/${name}"
+              find "$dest" -maxdepth 3 -ls
+              exit 1
+            fi
+            echo "✅ 已下载 ${name} ($(du -h "${dest}/${name}" | cut -f1))"
+          done
+
+      - name: 📤 上传 TaiLerDownloader_arm64.dylib 到主工作流
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TaiLerDownloader_arm64.dylib
+          path: apple-artifacts/TaiLerDownloader_arm64.dylib/TaiLerDownloader_arm64.dylib
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: 📤 上传 TaiLerDownloader_ios_arm64_device.dylib 到主工作流
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TaiLerDownloader_ios_arm64_device.dylib
+          path: apple-artifacts/TaiLerDownloader_ios_arm64_device.dylib/TaiLerDownloader_ios_arm64_device.dylib
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: 📤 上传 TaiLerDownloader_ios_arm64_simulator.dylib 到主工作流
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TaiLerDownloader_ios_arm64_simulator.dylib
+          path: apple-artifacts/TaiLerDownloader_ios_arm64_simulator.dylib/TaiLerDownloader_ios_arm64_simulator.dylib
+          retention-days: 30
+          if-no-files-found: error
 
   # ═══════════════════════════════════════════════════════════════
   #  发布 Release (仅在 tag 推送时触发)
@@ -1193,7 +1310,7 @@ jobs:
         with:
           path: artifacts
 
-      - name: 🍎 下载 Apple 产物（成功时）
+      - name: 🍎 下载 macOS x86_64 Apple 产物（可选）
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1201,13 +1318,13 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$APPLE_RUN_ID" ]; then
-            echo "::warning::未获取到 Apple run ID，跳过 Apple 产物下载"
+            echo "::warning::未获取到 Apple run ID，macOS x86_64 可选产物不可用（arm64/iOS 产物已由 gate 上传到主工作流）"
             exit 0
           fi
-          if gh run download "$APPLE_RUN_ID" --repo "$GITHUB_REPOSITORY" --dir artifacts --pattern 'TaiLerDownloader*.dylib'; then
-            echo "已下载 Apple 产物"
+          if gh run download "$APPLE_RUN_ID" --repo "$GITHUB_REPOSITORY" --dir artifacts --pattern 'TaiLerDownloader.dylib'; then
+            echo "已下载 macOS x86_64 Apple 产物"
           else
-            echo "::warning::Apple 产物不可用（可能因 runner 容量 cancelled），发布包将不包含 Apple 库"
+            echo "::warning::macOS x86_64 可选 Apple 产物不可用，发布包将不包含 x86_64 dylib"
           fi
 
       - name: 📦 打包为 7z
@@ -1248,18 +1365,18 @@ jobs:
           copy_required artifacts/TaiLerDownloader.dll/TaiLerDownloader.dll release_pkg/TaiLerDownloader.dll
           copy_required artifacts/TaiLerDownloader_arm64.dll/TaiLerDownloader_arm64.dll release_pkg/TaiLerDownloader_arm64.dll
 
-          # 桌面平台（macOS 可选）
+          # 桌面平台（macOS x86_64 可选，arm64 必需：由 gate 统一上传到主工作流）
           copy_optional artifacts/TaiLerDownloader.dylib/TaiLerDownloader.dylib release_pkg/TaiLerDownloader.dylib
-          copy_optional artifacts/TaiLerDownloader_arm64.dylib/TaiLerDownloader_arm64.dylib release_pkg/TaiLerDownloader_arm64.dylib
+          copy_required artifacts/TaiLerDownloader_arm64.dylib/TaiLerDownloader_arm64.dylib release_pkg/TaiLerDownloader_arm64.dylib
 
           # Android（必需）
           copy_required artifacts/TaiLerDownloader_android_arm64.so/TaiLerDownloader_android_arm64.so release_pkg/android/TaiLerDownloader_android_arm64.so
           copy_required artifacts/TaiLerDownloader_android_armv7.so/TaiLerDownloader_android_armv7.so release_pkg/android/TaiLerDownloader_android_armv7.so
           copy_required artifacts/TaiLerDownloader_android_x86_64.so/TaiLerDownloader_android_x86_64.so release_pkg/android/TaiLerDownloader_android_x86_64.so
 
-          # iOS（可选）
-          copy_optional artifacts/TaiLerDownloader_ios_arm64_device.dylib/TaiLerDownloader_ios_arm64_device.dylib release_pkg/ios/TaiLerDownloader_ios_arm64_device.dylib
-          copy_optional artifacts/TaiLerDownloader_ios_arm64_simulator.dylib/TaiLerDownloader_ios_arm64_simulator.dylib release_pkg/ios/TaiLerDownloader_ios_arm64_simulator.dylib
+          # iOS（必需：由 gate 统一上传到主工作流）
+          copy_required artifacts/TaiLerDownloader_ios_arm64_device.dylib/TaiLerDownloader_ios_arm64_device.dylib release_pkg/ios/TaiLerDownloader_ios_arm64_device.dylib
+          copy_required artifacts/TaiLerDownloader_ios_arm64_simulator.dylib/TaiLerDownloader_ios_arm64_simulator.dylib release_pkg/ios/TaiLerDownloader_ios_arm64_simulator.dylib
 
           # 鸿蒙（必需）
           copy_required artifacts/TaiLerDownloader_harmony_arm64.so/TaiLerDownloader_harmony_arm64.so release_pkg/harmony/TaiLerDownloader_harmony_arm64.so
