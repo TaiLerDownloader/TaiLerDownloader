@@ -904,7 +904,89 @@ jobs:
     outputs:
       apple_run_id: ${{ steps.wait_apple.outputs.run-id }}
     steps:
+      - name: 📥 检出代码（判定本次推送改动范围）
+        if: ${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 🔎 判定改动范围（仅非代码文件时跳过 Apple 监视）
+        id: detect
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+          # 仅分支推送可按改动范围跳过；PR / workflow_dispatch / tag 一律完整监视
+          if [ "$EVENT_NAME" != "push" ]; then
+            echo "事件 ${EVENT_NAME} 非分支推送，保持完整 Apple 监视"
+            exit 0
+          fi
+          if [ "${REF#refs/tags/}" != "$REF" ]; then
+            echo "tag 发布（${REF}）一律走完整 Apple 监视"
+            exit 0
+          fi
+          if [ -z "${BEFORE_SHA:-}" ] || [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
+            echo "无法确定推送前的提交（before=${BEFORE_SHA:-空}），保持完整 Apple 监视"
+            exit 0
+          fi
+          if ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            echo "本地缺少推送前提交 ${BEFORE_SHA}，保持完整 Apple 监视"
+            exit 0
+          fi
+          if ! CHANGED_RAW="$(git diff --name-only "$BEFORE_SHA" "$HEAD_SHA")"; then
+            echo "无法计算改动路径（${BEFORE_SHA}..${HEAD_SHA}），保持完整 Apple 监视"
+            exit 0
+          fi
+
+          CHANGED=()
+          while IFS= read -r f; do
+            [ -n "$f" ] && CHANGED+=("$f")
+          done <<< "$CHANGED_RAW"
+          if [ "${#CHANGED[@]}" -eq 0 ]; then
+            echo "未解析到改动路径（before=${BEFORE_SHA}, head=${HEAD_SHA}），保持完整 Apple 监视"
+            exit 0
+          fi
+
+          # 非代码文件白名单：workflow、Markdown/文档、许可证与变更说明类文件
+          is_non_code() {
+            case "$1" in
+              .github/*|*.md|*.rst|*.adoc|docs/*|doc/*|LICENSE*|LICENCE*|COPYING*|NOTICE*|CHANGELOG*|CHANGES*|AUTHORS*)
+                return 0
+                ;;
+              *)
+                return 1
+                ;;
+            esac
+          }
+
+          CODE_PATHS=()
+          for f in "${CHANGED[@]}"; do
+            if ! is_non_code "$f"; then
+              CODE_PATHS+=("$f")
+            fi
+          done
+
+          if [ "${#CODE_PATHS[@]}" -eq 0 ]; then
+            echo "本次仅改动非代码文件，跳过 Apple 监视，构建已在 Apple 工作流中触发"
+            echo "判定用改动路径列表（${#CHANGED[@]} 个）："
+            printf '  - %s\n' "${CHANGED[@]}"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "检测到代码相关改动，保持完整 Apple 监视（等待 / 最多重排 3 次 / 产物转存）"
+          echo "判定用改动路径列表（共 ${#CHANGED[@]} 个，其中代码相关 ${#CODE_PATHS[@]} 个）："
+          printf '  - %s\n' "${CHANGED[@]}"
+
       - name: 🍎 Apple lane 重排与判定（最多 3 次尝试）
+        if: ${{ steps.detect.outputs.skip != 'true' }}
         id: wait_apple
         shell: bash
         env:
@@ -1209,6 +1291,7 @@ jobs:
           echo "run-id=${FINAL_RUN_ID}" >> "$GITHUB_OUTPUT"
 
       - name: 📥 下载最终 Apple 产物（原生或回退）
+        if: ${{ steps.detect.outputs.skip != 'true' }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1251,6 +1334,7 @@ jobs:
           done
 
       - name: 📤 上传 TaiLerDownloader_arm64.dylib 到主工作流
+        if: ${{ steps.detect.outputs.skip != 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: TaiLerDownloader_arm64.dylib
@@ -1259,6 +1343,7 @@ jobs:
           if-no-files-found: error
 
       - name: 📤 上传 TaiLerDownloader_ios_arm64_device.dylib 到主工作流
+        if: ${{ steps.detect.outputs.skip != 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: TaiLerDownloader_ios_arm64_device.dylib
@@ -1267,6 +1352,7 @@ jobs:
           if-no-files-found: error
 
       - name: 📤 上传 TaiLerDownloader_ios_arm64_simulator.dylib 到主工作流
+        if: ${{ steps.detect.outputs.skip != 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: TaiLerDownloader_ios_arm64_simulator.dylib
