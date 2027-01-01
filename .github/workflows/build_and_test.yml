@@ -697,11 +697,11 @@ jobs:
           ln -sfn "$NDK_PREBUILT/lib" "$SHADOW_PREBUILT/lib"
           cat > "$SHADOW_PREBUILT/bin/clang" <<EOF
           #!/bin/sh
-          exec "$HOST_CLANG" -Qunused-arguments --sysroot="$NDK_SYSROOT" -resource-dir="$TC_DIR/resource-dir" -fuse-ld="$LLD_BIN" "\$@"
+          exec "$HOST_CLANG" -Qunused-arguments --sysroot="$NDK_SYSROOT" -resource-dir="$TC_DIR/resource-dir" --rtlib=compiler-rt -fuse-ld="$LLD_BIN" "\$@"
           EOF
           cat > "$SHADOW_PREBUILT/bin/clang++" <<EOF
           #!/bin/sh
-          exec "$HOST_CLANGXX" -Qunused-arguments --sysroot="$NDK_SYSROOT" -resource-dir="$TC_DIR/resource-dir" -fuse-ld="$LLD_BIN" -stdlib=libc++ "\$@"
+          exec "$HOST_CLANGXX" -Qunused-arguments --sysroot="$NDK_SYSROOT" -resource-dir="$TC_DIR/resource-dir" --rtlib=compiler-rt -fuse-ld="$LLD_BIN" -stdlib=libc++ "\$@"
           EOF
           chmod +x "$SHADOW_PREBUILT/bin/clang" "$SHADOW_PREBUILT/bin/clang++"
           ln -sfn "$LLVM_AR" "$SHADOW_PREBUILT/bin/llvm-ar"
@@ -719,11 +719,11 @@ jobs:
             CLANG_TRIPLE="$3"
             cat > "$TC_DIR/bin/${CLANG_TRIPLE}-clang" <<EOF
           #!/bin/sh
-          exec "$HOST_CLANG" -Qunused-arguments --target=$CLANG_TRIPLE --sysroot="$NDK_SYSROOT" -resource-dir="$TC_DIR/resource-dir" -fuse-ld="$LLD_BIN" "\$@"
+          exec "$HOST_CLANG" -Qunused-arguments --target=$CLANG_TRIPLE --sysroot="$NDK_SYSROOT" -resource-dir="$TC_DIR/resource-dir" --rtlib=compiler-rt -fuse-ld="$LLD_BIN" "\$@"
           EOF
             cat > "$TC_DIR/bin/${CLANG_TRIPLE}-clang++" <<EOF
           #!/bin/sh
-          exec "$HOST_CLANGXX" -Qunused-arguments --target=$CLANG_TRIPLE --sysroot="$NDK_SYSROOT" -resource-dir="$TC_DIR/resource-dir" -fuse-ld="$LLD_BIN" -stdlib=libc++ "\$@"
+          exec "$HOST_CLANGXX" -Qunused-arguments --target=$CLANG_TRIPLE --sysroot="$NDK_SYSROOT" -resource-dir="$TC_DIR/resource-dir" --rtlib=compiler-rt -fuse-ld="$LLD_BIN" -stdlib=libc++ "\$@"
           EOF
             chmod +x "$TC_DIR/bin/${CLANG_TRIPLE}-clang" "$TC_DIR/bin/${CLANG_TRIPLE}-clang++"
             cat > "$TC_DIR/android-${ANDROID_ABI_NAME}.cmake" <<EOF
