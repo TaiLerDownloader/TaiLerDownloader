@@ -527,13 +527,17 @@ jobs:
             aarch64-linux-android
             armv7-linux-androideabi
 
-      - name: 🔧 安装系统依赖 (CMake/Clang/LLVM/lld/libclang/jq/unzip)
+      - name: 🔧 安装系统依赖 (CMake/Clang-21/LLVM-21/lld-21/libclang-21/jq/unzip)
         run: |
           set -euo pipefail
           # Android arm 目标使用 arm64 宿主原生 clang/LLVM 交叉编译（配合 NDK sysroot），
           # 不使用容器或 qemu 等模拟层。
+          # 固定使用与 NDK r30（clang 21）匹配的原生 arm64 clang-21/LLVM-21，避免 Ubuntu 24.04
+          # 自带 clang 18 无法编译 NDK r30 的 libc++ 21 头文件（__builtin_clzg/ctzg）。
+          sudo curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor --yes -o /usr/share/keyrings/llvm-snapshot.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.gpg arch=arm64] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" | sudo tee /etc/apt/sources.list.d/llvm-21.list >/dev/null
           sudo apt-get update
-          sudo apt-get install -y binutils cmake clang llvm lld libclang-dev jq unzip
+          sudo apt-get install -y binutils cmake jq unzip clang-21 lld-21 llvm-21 libclang-21-dev
 
       - name: 📦 缓存 Cargo (Linux arm64)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -644,21 +648,36 @@ jobs:
             exit 1
           fi
 
-          HOST_CLANG=$(readlink -f "$(command -v clang)")
+          HOST_CLANG_BIN="$(command -v clang-21 || command -v clang || true)"
+          if [ -z "$HOST_CLANG_BIN" ]; then
+            echo "::error::未找到宿主 clang-21/clang"
+            exit 1
+          fi
+          HOST_CLANG=$(readlink -f "$HOST_CLANG_BIN")
           LLVM_BIN_DIR="$(dirname "$HOST_CLANG")"
           LLVM_LIB_DIR="$(dirname "$LLVM_BIN_DIR")/lib"
           HOST_CLANGXX="$LLVM_BIN_DIR/clang++"
           if [ ! -x "$HOST_CLANGXX" ]; then
-            HOST_CLANGXX="$(command -v clang++ || true)"
+            for c in clang++-21 clang++; do
+              cand="$(command -v "$c" 2>/dev/null || true)"
+              if [ -n "$cand" ]; then
+                HOST_CLANGXX="$(readlink -f "$cand")"
+                break
+              fi
+            done
           fi
           resolve_llvm_tool() {
             local name="$1" found=""
             if [ -x "$LLVM_BIN_DIR/$name" ]; then
               found="$LLVM_BIN_DIR/$name"
+            elif [ -x "$LLVM_BIN_DIR/${name}-21" ]; then
+              found="$LLVM_BIN_DIR/${name}-21"
+            elif command -v "${name}-21" >/dev/null 2>&1; then
+              found="$(command -v "${name}-21")"
             elif command -v "$name" >/dev/null 2>&1; then
               found="$(command -v "$name")"
             else
-              found=$(find /usr/lib/llvm-* -maxdepth 2 -name "$name" 2>/dev/null | sort -V | tail -1 || true)
+              found=$(find /usr/lib/llvm-21/bin -maxdepth 1 -name "$name" 2>/dev/null | head -1 || true)
             fi
             [ -n "$found" ] && [ -x "$found" ] || { echo "::error::未找到宿主 LLVM 工具: $name" >&2; return 1; }
             echo "$found"
