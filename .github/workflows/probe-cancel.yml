@@ -1,6 +1,7 @@
 name: probe-cancel
 
 on:
+  push:
   workflow_dispatch:
 
 permissions:
