@@ -105,14 +105,14 @@ jobs:
           cargo deny --config deny.toml check advisories bans sources
 
   # ═══════════════════════════════════════════════════════════════
-  #  Linux x86_64：原生构建 + 原生测试 + Android/HarmonyOS 交叉构建
+  #  Linux x86_64：原生构建 + 原生测试 + Android x86_64/HarmonyOS x86_64
   #  （按系统+架构一个 job，构建与测试同机完成）
   # ═══════════════════════════════════════════════════════════════
   linux-x64:
     needs: resolve-deps
     if: ${{ needs.resolve-deps.result == 'success' }}
     runs-on: ubuntu-24.04
-    name: Linux x64 构建与测试 + Android/HarmonyOS (ubuntu-24.04)
+    name: Linux x64 构建与测试 + Android/HarmonyOS x86_64 (ubuntu-24.04)
     timeout-minutes: 150
 
     steps:
@@ -129,15 +129,13 @@ jobs:
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: |
-            aarch64-linux-android
-            armv7-linux-androideabi
             x86_64-linux-android
 
       - name: 🔧 安装系统依赖 (CMake/Clang/LLVM/jq/unzip/交叉 strip)
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y binutils binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi binutils-x86-64-linux-gnu cmake clang llvm jq unzip
+          sudo apt-get install -y binutils binutils-x86-64-linux-gnu cmake clang llvm jq unzip
 
       - name: 📦 缓存 Cargo (Linux x64)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -218,58 +216,6 @@ jobs:
         run: |
           set -euo pipefail
           cargo install cargo-ndk --version 4.1.2
-
-      # ── Android arm64-v8a ──
-      - name: 📱 构建并校验 Android arm64-v8a
-        env:
-          BINDGEN_EXTRA_CLANG_ARGS_aarch64-linux-android: "--target=aarch64-linux-android21"
-        run: |
-          set -euo pipefail
-          export ANDROID_NDK_HOME="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/ndk/${ANDROID_NDK_VERSION}"
-          if [ ! -d "$ANDROID_NDK_HOME" ]; then
-            echo "::error::未找到固定版本 Android NDK ${ANDROID_NDK_VERSION}: $ANDROID_NDK_HOME"
-            ls -la "${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/ndk" || :
-            exit 1
-          fi
-          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
-          cargo ndk --target arm64-v8a --platform 21 build --release --features android
-          cp target/aarch64-linux-android/release/libTaiLerDownloader.so TaiLerDownloader_android_arm64.so
-          aarch64-linux-gnu-strip TaiLerDownloader_android_arm64.so
-          bash scripts/validate_artifact.sh --kind elf --arch arm64 --require-jni --file TaiLerDownloader_android_arm64.so
-
-      - name: 📤 上传 Android arm64-v8a 产物
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: TaiLerDownloader_android_arm64.so
-          path: TaiLerDownloader_android_arm64.so
-          retention-days: 30
-          if-no-files-found: error
-
-      # ── Android armeabi-v7a ──
-      - name: 📱 构建并校验 Android armeabi-v7a
-        env:
-          BINDGEN_EXTRA_CLANG_ARGS_armv7-linux-androideabi: "--target=armv7a-linux-androideabi21"
-        run: |
-          set -euo pipefail
-          export ANDROID_NDK_HOME="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/ndk/${ANDROID_NDK_VERSION}"
-          if [ ! -d "$ANDROID_NDK_HOME" ]; then
-            echo "::error::未找到固定版本 Android NDK ${ANDROID_NDK_VERSION}: $ANDROID_NDK_HOME"
-            ls -la "${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/ndk" || :
-            exit 1
-          fi
-          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
-          cargo ndk --target armeabi-v7a --platform 21 build --release --features android
-          cp target/armv7-linux-androideabi/release/libTaiLerDownloader.so TaiLerDownloader_android_armv7.so
-          arm-linux-gnueabi-strip TaiLerDownloader_android_armv7.so
-          bash scripts/validate_artifact.sh --kind elf --arch armv7 --require-jni --file TaiLerDownloader_android_armv7.so
-
-      - name: 📤 上传 Android armeabi-v7a 产物
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: TaiLerDownloader_android_armv7.so
-          path: TaiLerDownloader_android_armv7.so
-          retention-days: 30
-          if-no-files-found: error
 
       # ── Android x86_64 ──
       - name: 📱 构建并校验 Android x86_64
@@ -507,29 +453,6 @@ jobs:
           } >> "$GITHUB_ENV"
           echo "$NDK_LLVM/bin" >> "$GITHUB_PATH"
 
-      # ── HarmonyOS arm64 ──
-      - name: 🏗️ 编译并校验 HarmonyOS arm64
-        run: |
-          set -euo pipefail
-          cargo +nightly-2026-12-30 build --release --target aarch64-unknown-linux-ohos
-          cp target/aarch64-unknown-linux-ohos/release/libTaiLerDownloader.so TaiLerDownloader_harmony_arm64.so
-          bash scripts/validate_artifact.sh --kind elf --arch arm64 --file TaiLerDownloader_harmony_arm64.so
-
-      - name: 📦 使用 UPX 5.1.1 压缩 HarmonyOS arm64 产物
-        uses: crazy-max/ghaction-upx@835d1b5f38e9e1d41855ba83b41b81f380a53642 # v4.1.0
-        with:
-          version: v5.1.1
-          files: TaiLerDownloader_harmony_arm64.so
-          args: --best --lzma
-
-      - name: 📤 上传 HarmonyOS arm64 产物
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: TaiLerDownloader_harmony_arm64.so
-          path: TaiLerDownloader_harmony_arm64.so
-          retention-days: 30
-          if-no-files-found: error
-
       # ── HarmonyOS x86_64 ──
       - name: 🏗️ 编译并校验 HarmonyOS x86_64
         run: |
@@ -554,14 +477,15 @@ jobs:
           if-no-files-found: error
 
   # ═══════════════════════════════════════════════════════════════
-  #  Linux arm64：原生构建 + 原生测试
+  #  Linux arm64：原生构建 + 原生测试 + Android arm64/armv7 + HarmonyOS arm64
+  #  （按系统+架构一个 job，构建与测试同机完成）
   # ═══════════════════════════════════════════════════════════════
   linux-arm64:
     needs: resolve-deps
     if: ${{ needs.resolve-deps.result == 'success' }}
     runs-on: ubuntu-24.04-arm
-    name: Linux arm64 构建与测试 (ubuntu-24.04-arm)
-    timeout-minutes: 90
+    name: Linux arm64 构建与测试 + Android/HarmonyOS arm (ubuntu-24.04-arm)
+    timeout-minutes: 180
 
     steps:
       - name: 📥 检出代码
@@ -573,14 +497,22 @@ jobs:
           name: cargo-lockfile
           path: .
 
-      - name: 🦀 安装 Rust 工具链
+      - name: 🦀 安装 Rust 工具链 (stable + Android 目标)
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: |
+            aarch64-linux-android
+            armv7-linux-androideabi
 
-      - name: 🔧 安装系统依赖 (CMake/Clang/LLVM)
+      - name: 🔧 安装系统依赖 (CMake/Clang/LLVM/jq/unzip/QEMU+amd64 运行库)
         run: |
           set -euo pipefail
+          sudo dpkg --add-architecture amd64
           sudo apt-get update
-          sudo apt-get install -y binutils cmake clang llvm
+          sudo apt-get install -y binutils cmake clang llvm jq unzip qemu-user-static binfmt-support
+          # Android NDK r30 与 OpenHarmony SDK 的 Linux LLVM 工具链只有 linux-x86_64 版本，
+          # 在 arm64 host 上通过 qemu-x86_64 运行，需要对应的 x86_64 运行库。
+          sudo apt-get install -y libc6:amd64 libgcc-s1:amd64 libstdc++6:amd64 zlib1g:amd64 libtinfo6:amd64
 
       - name: 📦 缓存 Cargo (Linux arm64)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -654,6 +586,346 @@ jobs:
         with:
           name: TaiLerDownloader_arm64.so
           path: TaiLerDownloader_arm64.so
+          retention-days: 30
+          if-no-files-found: error
+
+
+      - name: 📱 安装 cargo-ndk
+        run: |
+          set -euo pipefail
+          cargo install cargo-ndk --version 4.1.2
+
+      - name: 📱 安装 Android NDK (arm64 host 经 qemu 运行 x86_64 工具链)
+        run: |
+          set -euo pipefail
+          # GitHub ubuntu-24.04-arm 镜像未预装 Android SDK/NDK；NDK r30 只提供 linux-x86_64 主机工具链，
+          # 通过 qemu-user-static + binfmt 在 arm64 host 上执行 NDK 编译器/链接器，交叉编译 arm64/armv7 目标。
+          if [ ! -d /proc/sys/fs/binfmt_misc ] || [ ! -e /proc/sys/fs/binfmt_misc/register ]; then
+            sudo mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc || echo "⚠️ binfmt_misc 挂载失败"
+          fi
+          if [ ! -e /proc/sys/fs/binfmt_misc/qemu-x86_64 ]; then
+            sudo update-binfmts --enable qemu-x86_64 || echo "⚠️ update-binfmts 启用失败，尝试 systemd-binfmt"
+          fi
+          if [ ! -e /proc/sys/fs/binfmt_misc/qemu-x86_64 ]; then
+            sudo systemctl restart systemd-binfmt || echo "⚠️ systemd-binfmt 重启失败"
+          fi
+          if [ ! -e /proc/sys/fs/binfmt_misc/qemu-x86_64 ]; then
+            echo "::error::qemu-x86_64 binfmt 未启用，无法在 arm64 host 运行 NDK 工具链"
+            ls -la /proc/sys/fs/binfmt_misc || :
+            exit 1
+          fi
+          NDK_DIR="$HOME/android-ndk/${ANDROID_NDK_VERSION}"
+          if [ ! -x "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]; then
+            mkdir -p "$HOME/android-ndk"
+            curl -fL --retry 3 --retry-delay 5 -o /tmp/android-ndk-r30-linux.zip \
+              https://dl.google.com/android/repository/android-ndk-r30-linux.zip
+            echo "5107f898313790e449e87eee2183d9a20602dee9  /tmp/android-ndk-r30-linux.zip" | sha1sum -c -
+            rm -rf /tmp/android-ndk-unpack && mkdir -p /tmp/android-ndk-unpack
+            unzip -q /tmp/android-ndk-r30-linux.zip -d /tmp/android-ndk-unpack
+            rm -f /tmp/android-ndk-r30-linux.zip
+            NDK_EXTRACTED=$(find /tmp/android-ndk-unpack -maxdepth 1 -mindepth 1 -type d | head -1)
+            if [ -z "$NDK_EXTRACTED" ] || [ ! -d "$NDK_EXTRACTED" ]; then
+              echo "::error::Android NDK 解压目录缺失"
+              exit 1
+            fi
+            rm -rf "$NDK_DIR"
+            mv "$NDK_EXTRACTED" "$NDK_DIR"
+          fi
+          echo "Android NDK: $NDK_DIR"
+          "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
+
+      # ── Android arm64-v8a ──
+      - name: 📱 构建并校验 Android arm64-v8a
+        env:
+          BINDGEN_EXTRA_CLANG_ARGS_aarch64-linux-android: "--target=aarch64-linux-android21"
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$HOME/android-ndk/${ANDROID_NDK_VERSION}}"
+          if [ ! -d "$ANDROID_NDK_HOME" ]; then
+            echo "::error::未找到固定版本 Android NDK ${ANDROID_NDK_VERSION}: $ANDROID_NDK_HOME"
+            exit 1
+          fi
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
+          cargo ndk --target arm64-v8a --platform 21 build --release --features android
+          cp target/aarch64-linux-android/release/libTaiLerDownloader.so TaiLerDownloader_android_arm64.so
+          LLVM_STRIP=$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -type f -name llvm-strip | head -1)
+          if [ -z "$LLVM_STRIP" ] || [ ! -x "$LLVM_STRIP" ]; then
+            echo "::error::未找到 NDK llvm-strip"
+            exit 1
+          fi
+          "$LLVM_STRIP" TaiLerDownloader_android_arm64.so
+          bash scripts/validate_artifact.sh --kind elf --arch arm64 --require-jni --file TaiLerDownloader_android_arm64.so
+
+      - name: 📤 上传 Android arm64-v8a 产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TaiLerDownloader_android_arm64.so
+          path: TaiLerDownloader_android_arm64.so
+          retention-days: 30
+          if-no-files-found: error
+
+      # ── Android armeabi-v7a ──
+      - name: 📱 构建并校验 Android armeabi-v7a
+        env:
+          BINDGEN_EXTRA_CLANG_ARGS_armv7-linux-androideabi: "--target=armv7a-linux-androideabi21"
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$HOME/android-ndk/${ANDROID_NDK_VERSION}}"
+          if [ ! -d "$ANDROID_NDK_HOME" ]; then
+            echo "::error::未找到固定版本 Android NDK ${ANDROID_NDK_VERSION}: $ANDROID_NDK_HOME"
+            exit 1
+          fi
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
+          cargo ndk --target armeabi-v7a --platform 21 build --release --features android
+          cp target/armv7-linux-androideabi/release/libTaiLerDownloader.so TaiLerDownloader_android_armv7.so
+          LLVM_STRIP=$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -type f -name llvm-strip | head -1)
+          if [ -z "$LLVM_STRIP" ] || [ ! -x "$LLVM_STRIP" ]; then
+            echo "::error::未找到 NDK llvm-strip"
+            exit 1
+          fi
+          "$LLVM_STRIP" TaiLerDownloader_android_armv7.so
+          bash scripts/validate_artifact.sh --kind elf --arch armv7 --require-jni --file TaiLerDownloader_android_armv7.so
+
+      - name: 📤 上传 Android armeabi-v7a 产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TaiLerDownloader_android_armv7.so
+          path: TaiLerDownloader_android_armv7.so
+          retention-days: 30
+          if-no-files-found: error
+
+      # ── HarmonyOS ──
+      - name: 📥 手动下载并解压 OpenHarmony SDK
+        id: setup-ohos
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          SDK_VERSION="${OHOS_SDK_VERSION}"
+          SDK_DIR="$HOME/ohos-sdk"
+          mkdir -p "$SDK_DIR" && cd "$SDK_DIR"
+
+          echo "📥 从 GitHub mirror 下载 OHOS SDK $SDK_VERSION ..."
+          download_ok=0
+          for attempt in 1 2 3; do
+            rm -f ohos-sdk-windows_linux-public.tar.gz*
+            if gh release download "$SDK_VERSION" \
+              --pattern 'ohos-sdk-windows_linux-public.tar.gz*' \
+              --repo openharmony-rs/ohos-sdk; then
+              download_ok=1
+              break
+            fi
+            echo "⚠️ OHOS SDK 下载失败（第 $attempt 次），10 秒后重试..."
+            sleep 10
+          done
+          if [ "$download_ok" != "1" ]; then
+            echo "::error::OHOS SDK 下载失败"
+            exit 1
+          fi
+
+          # 合并分片文件（如果有）
+          if ls ohos-sdk-windows_linux-public.tar.gz.a? 1>/dev/null 2>&1; then
+            cat ohos-sdk-windows_linux-public.tar.gz.a? > ohos-sdk-windows_linux-public.tar.gz
+            rm -f ohos-sdk-windows_linux-public.tar.gz.a?
+          fi
+
+          # 固定校验和，防止 release 资产被替换
+          echo "${OHOS_SDK_SHA256}  ohos-sdk-windows_linux-public.tar.gz" | sha256sum -c -
+
+          echo "📦 解压 SDK ..."
+          tar -xf ohos-sdk-windows_linux-public.tar.gz
+          rm -f ohos-sdk-windows_linux-public.tar.gz*
+
+          echo "🔍 探测 SDK 目录结构 ..."
+          find "$SDK_DIR" -maxdepth 4 -type d | head -20
+
+          LINUX_DIR=$(find "$SDK_DIR" -maxdepth 3 -type d -name "linux" | head -1)
+          if [ -z "$LINUX_DIR" ]; then
+            echo "::error::找不到 linux 目录"
+            find "$SDK_DIR" -maxdepth 4 -type d | head -30
+            exit 1
+          fi
+          echo "✅ LINUX_DIR=$LINUX_DIR"
+
+          rm -rf "$(dirname "$LINUX_DIR")/windows" "$(dirname "$LINUX_DIR")/ohos" 2>/dev/null || :
+
+          if ls "$LINUX_DIR"/*.zip 1>/dev/null 2>&1; then
+            echo "📦 解压 native zip 包 ..."
+            for z in "$LINUX_DIR"/*.zip; do
+              echo "  -> $(basename "$z")"
+              unzip -qo "$z" -d "$LINUX_DIR"
+              rm -f "$z"
+            done
+          fi
+
+          ls -la "$LINUX_DIR/" || :
+
+          if [ -d "$LINUX_DIR/native" ]; then
+            OHOS_NDK="$LINUX_DIR/native"
+          else
+            OHOS_NDK=$(find "$LINUX_DIR" -maxdepth 2 -type d -name "native" | head -1)
+          fi
+
+          if [ -z "$OHOS_NDK" ] || [ ! -d "$OHOS_NDK" ]; then
+            echo "::error::找不到 native 目录"
+            find "$LINUX_DIR" -maxdepth 3 -type d | head -30
+            exit 1
+          fi
+
+          echo "✅ OHOS_NDK_HOME=$OHOS_NDK"
+          ls -la "$OHOS_NDK/build/cmake/" 2>/dev/null || echo "⚠️ cmake 目录不存在"
+          ls -la "$OHOS_NDK/llvm/bin/" 2>/dev/null | head -5 || echo "⚠️ llvm/bin 目录不存在"
+
+          echo "ohos-ndk-home=$OHOS_NDK" >> $GITHUB_OUTPUT
+
+      - name: 🦀 安装 Rust nightly (OHOS 支持，固定日期)
+        uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
+        with:
+          toolchain: nightly-2026-12-30
+          targets: |
+            aarch64-unknown-linux-ohos
+            x86_64-unknown-linux-ohos
+
+      - name: 🔧 配置 OHOS 交叉工具链 (clang wrapper + cargo config)
+        env:
+          OHOS_NDK_HOME: ${{ steps.setup-ohos.outputs.ohos-ndk-home }}
+        run: |
+          set -euo pipefail
+          echo "OHOS_NDK_HOME=$OHOS_NDK_HOME"
+          ls -la "$OHOS_NDK_HOME/build/cmake/" 2>/dev/null || echo "Listing NDK..."
+
+          NDK_LLVM="$OHOS_NDK_HOME/llvm"
+          SYSROOT="$OHOS_NDK_HOME/sysroot"
+
+          # ===== 修复: OHOS 用 libc++ (LLVM) 而非 libstdc++ (GNU) =====
+          # boring-sys2 等 crate 链接时传 -lstdc++，OHOS sysroot 里没有
+          for ARCH_DIR in aarch64-linux-ohos x86_64-linux-ohos; do
+            LIB_DIR="$SYSROOT/usr/lib/$ARCH_DIR"
+            if [ -d "$LIB_DIR" ]; then
+              echo "🔗 修复 $ARCH_DIR: libstdc++ → libc++"
+              if [ -f "$LIB_DIR/libc++.so" ] && [ ! -f "$LIB_DIR/libstdc++.so" ]; then
+                ln -sf libc++.so "$LIB_DIR/libstdc++.so"
+              fi
+              if [ -f "$LIB_DIR/libc++_static.a" ] && [ ! -f "$LIB_DIR/libstdc++.a" ]; then
+                ln -sf libc++_static.a "$LIB_DIR/libstdc++.a"
+              elif [ -f "$LIB_DIR/libc++.a" ] && [ ! -f "$LIB_DIR/libstdc++.a" ]; then
+                ln -sf libc++.a "$LIB_DIR/libstdc++.a"
+              fi
+              ls -la "$LIB_DIR"/libstdc++* "$LIB_DIR"/libc++* 2>/dev/null || :
+            else
+              echo "⚠️  $LIB_DIR 不存在，尝试搜索..."
+              find "$SYSROOT" -name "libc++*" -type f 2>/dev/null | head -5
+            fi
+          done
+
+          mkdir -p "$HOME/.ohos-wrappers"
+
+          # aarch64 clang wrapper (含 -lstdc++ → -lc++ 替换)
+          cat > "$HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang.sh" << 'WRAPPER'
+          #!/bin/bash
+          ARGS=()
+          for arg in "$@"; do
+            if [ "$arg" = "-lstdc++" ]; then ARGS+=("-lc++")
+            else ARGS+=("$arg"); fi
+          done
+          exec "PLACEHOLDER_LLVM/bin/clang" --target=aarch64-linux-ohos --sysroot="PLACEHOLDER_SYSROOT" "${ARGS[@]}"
+          WRAPPER
+          sed -i "s|PLACEHOLDER_LLVM|$NDK_LLVM|g; s|PLACEHOLDER_SYSROOT|$SYSROOT|g" "$HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang.sh"
+          chmod +x "$HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang.sh"
+
+          # x86_64 clang wrapper
+          cat > "$HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang.sh" << 'WRAPPER'
+          #!/bin/bash
+          ARGS=()
+          for arg in "$@"; do
+            if [ "$arg" = "-lstdc++" ]; then ARGS+=("-lc++")
+            else ARGS+=("$arg"); fi
+          done
+          exec "PLACEHOLDER_LLVM/bin/clang" --target=x86_64-linux-ohos --sysroot="PLACEHOLDER_SYSROOT" "${ARGS[@]}"
+          WRAPPER
+          sed -i "s|PLACEHOLDER_LLVM|$NDK_LLVM|g; s|PLACEHOLDER_SYSROOT|$SYSROOT|g" "$HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang.sh"
+          chmod +x "$HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang.sh"
+
+          # aarch64 C++ wrapper
+          cat > "$HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang++.sh" << 'WRAPPER'
+          #!/bin/bash
+          ARGS=()
+          for arg in "$@"; do
+            if [ "$arg" = "-lstdc++" ]; then ARGS+=("-lc++")
+            else ARGS+=("$arg"); fi
+          done
+          exec "PLACEHOLDER_LLVM/bin/clang++" --target=aarch64-linux-ohos --sysroot="PLACEHOLDER_SYSROOT" "${ARGS[@]}"
+          WRAPPER
+          sed -i "s|PLACEHOLDER_LLVM|$NDK_LLVM|g; s|PLACEHOLDER_SYSROOT|$SYSROOT|g" "$HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang++.sh"
+          chmod +x "$HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang++.sh"
+
+          # x86_64 C++ wrapper
+          cat > "$HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang++.sh" << 'WRAPPER'
+          #!/bin/bash
+          ARGS=()
+          for arg in "$@"; do
+            if [ "$arg" = "-lstdc++" ]; then ARGS+=("-lc++")
+            else ARGS+=("$arg"); fi
+          done
+          exec "PLACEHOLDER_LLVM/bin/clang++" --target=x86_64-linux-ohos --sysroot="PLACEHOLDER_SYSROOT" "${ARGS[@]}"
+          WRAPPER
+          sed -i "s|PLACEHOLDER_LLVM|$NDK_LLVM|g; s|PLACEHOLDER_SYSROOT|$SYSROOT|g" "$HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang++.sh"
+          chmod +x "$HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang++.sh"
+
+          # 配置 Cargo linker + ar
+          mkdir -p .cargo
+          cat > .cargo/config.toml << CARGO_CFG
+          [target.aarch64-unknown-linux-ohos]
+          ar = "llvm-ar"
+          linker = "$HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang.sh"
+
+          [target.x86_64-unknown-linux-ohos]
+          ar = "llvm-ar"
+          linker = "$HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang.sh"
+          CARGO_CFG
+
+          # 设置 CC/CXX/AR/RANLIB/CMAKE_TOOLCHAIN 给后续构建步骤
+          {
+            echo "CC=$NDK_LLVM/bin/clang"
+            echo "CXX=$NDK_LLVM/bin/clang++"
+            echo "CC_aarch64_unknown_linux_ohos=$HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang.sh"
+            echo "CXX_aarch64_unknown_linux_ohos=$HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang++.sh"
+            echo "CC_x86_64_unknown_linux_ohos=$HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang.sh"
+            echo "CXX_x86_64_unknown_linux_ohos=$HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang++.sh"
+            echo "AR_aarch64_unknown_linux_ohos=$NDK_LLVM/bin/llvm-ar"
+            echo "AR_x86_64_unknown_linux_ohos=$NDK_LLVM/bin/llvm-ar"
+            echo "RANLIB_aarch64_unknown_linux_ohos=$NDK_LLVM/bin/llvm-ranlib"
+            echo "RANLIB_x86_64_unknown_linux_ohos=$NDK_LLVM/bin/llvm-ranlib"
+            echo "CMAKE_TOOLCHAIN_FILE_aarch64_unknown_linux_ohos=$OHOS_NDK_HOME/build/cmake/ohos.toolchain.cmake"
+            echo "CMAKE_TOOLCHAIN_FILE_x86_64_unknown_linux_ohos=$OHOS_NDK_HOME/build/cmake/ohos.toolchain.cmake"
+            echo "CXXSTDLIB=c++"
+            echo "OHOS_NDK_HOME=$OHOS_NDK_HOME"
+          } >> "$GITHUB_ENV"
+          echo "$NDK_LLVM/bin" >> "$GITHUB_PATH"
+
+      # ── HarmonyOS arm64 ──
+      - name: 🏗️ 编译并校验 HarmonyOS arm64
+        run: |
+          set -euo pipefail
+          cargo +nightly-2026-12-30 build --release --target aarch64-unknown-linux-ohos
+          cp target/aarch64-unknown-linux-ohos/release/libTaiLerDownloader.so TaiLerDownloader_harmony_arm64.so
+          bash scripts/validate_artifact.sh --kind elf --arch arm64 --file TaiLerDownloader_harmony_arm64.so
+
+      - name: 📦 使用 UPX 5.1.1 压缩 HarmonyOS arm64 产物
+        uses: crazy-max/ghaction-upx@835d1b5f38e9e1d41855ba83b41b81f380a53642 # v4.1.0
+        with:
+          version: v5.1.1
+          files: TaiLerDownloader_harmony_arm64.so
+          args: --best --lzma
+
+      - name: 📤 上传 HarmonyOS arm64 产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TaiLerDownloader_harmony_arm64.so
+          path: TaiLerDownloader_harmony_arm64.so
           retention-days: 30
           if-no-files-found: error
 
