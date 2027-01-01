@@ -922,6 +922,12 @@ jobs:
               [ -n "${name:-}" ] || continue
               echo "  [${label}] ${name}: ${conclusion}"
               case "$conclusion" in
+                abandoned)
+                  echo "  [${label}] ${name}: abandoned 视为 cancelled（runner 队列超时未获取到机器）"
+                  conclusion="cancelled"
+                  ;;
+              esac
+              case "$conclusion" in
                 success) success=$((success+1)) ;;
                 skipped) skipped=$((skipped+1)) ;;
                 cancelled) ;;
@@ -1027,12 +1033,16 @@ jobs:
 
           selftest_expect_ok "门禁自检-arm64原生成功" 0 success success success skipped
           selftest_expect_ok "门禁自检-arm64取消但fallback成功" 0 success success cancelled success
+          selftest_expect_ok "门禁自检-arm64 abandoned但fallback成功" 0 success success abandoned success
           selftest_expect_ok "门禁自检-arm64与fallback双取消" 1 success success cancelled cancelled
+          selftest_expect_ok "门禁自检-arm64 abandoned且fallback取消" 1 success success abandoned cancelled
+          selftest_expect_ok "门禁自检-arm64取消且fallback abandoned" 1 success success cancelled abandoned
           selftest_expect_ok "门禁自检-x86取消容忍" 1 success cancelled success skipped
           selftest_expect_fail "门禁自检-arm64 failure" success success failure skipped
           selftest_expect_fail "门禁自检-arm64 timed_out" success success timed_out skipped
           selftest_expect_fail "门禁自检-fallback failure" success success cancelled failure
           selftest_expect_fail "门禁自检-fallback timed_out" success success cancelled timed_out
+          selftest_expect_fail "门禁自检-fallback abandoned+arm64 failure" success success failure abandoned
           selftest_expect_fail "门禁自检-arm64取消但fallback未执行" success success cancelled skipped
           selftest_expect_fail "门禁自检-x86 failure" success failure success skipped
           echo "✅ 门禁判定自检通过：arm64 成功或 fallback 成功均通过，双 cancelled 容忍，failure/timed_out/异常阻断"

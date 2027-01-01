@@ -379,7 +379,8 @@ jobs:
   # ═══════════════════════════════════════════════════════════════
   macos-arm64-fallback:
     needs: macos-arm64
-    if: ${{ always() && needs.macos-arm64.result == 'cancelled' }}
+    # 注意：runner 排队超时被取消时，API conclusion 为 cancelled，但 needs.result 为 abandoned（GitHub 未文档化取值）
+    if: ${{ always() && (needs.macos-arm64.result == 'cancelled' || needs.macos-arm64.result == 'abandoned') }}
     runs-on: macos-26-intel
     name: macOS arm64 + iOS 回退交叉构建 (macos-26-intel fallback)
     timeout-minutes: 60
