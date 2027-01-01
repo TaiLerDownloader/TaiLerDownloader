@@ -686,6 +686,10 @@ jobs:
           SHADOW_NDK="$HOME/android-native-ndk"
           SHADOW_PREBUILT="$SHADOW_NDK/toolchains/llvm/prebuilt/linux-x86_64"
           mkdir -p "$SHADOW_PREBUILT/bin"
+          # runner 上的 CMake 3.31 在 arm64 宿主上仍按 x86_64/其它 分支把 Android host tag 判为 linux-x86，
+          # 4.5 则判为 linux-arm64；这里把两个 tag 都指向影子 prebuilt 目录，避免 CMake 找不到统一工具链 sysroot。
+          ln -sfn linux-x86_64 "$SHADOW_NDK/toolchains/llvm/prebuilt/linux-x86"
+          ln -sfn linux-x86_64 "$SHADOW_NDK/toolchains/llvm/prebuilt/linux-arm64"
           ln -sfn "$NDK_DIR/source.properties" "$SHADOW_NDK/source.properties"
           ln -sfn "$NDK_DIR/build" "$SHADOW_NDK/build"
           ln -sfn "$NDK_SYSROOT" "$SHADOW_PREBUILT/sysroot"
