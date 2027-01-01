@@ -105,14 +105,14 @@ jobs:
           cargo deny --config deny.toml check advisories bans sources
 
   # ═══════════════════════════════════════════════════════════════
-  #  Linux x86_64：原生构建 + 原生测试 + Android x86_64/HarmonyOS x86_64
+  #  Linux x86_64：原生构建 + 原生测试 + Android x86_64/HarmonyOS x86_64/arm64
   #  （按系统+架构一个 job，构建与测试同机完成）
   # ═══════════════════════════════════════════════════════════════
   linux-x64:
     needs: resolve-deps
     if: ${{ needs.resolve-deps.result == 'success' }}
     runs-on: ubuntu-24.04
-    name: Linux x64 构建与测试 + Android/HarmonyOS x86_64 (ubuntu-24.04)
+    name: Linux x64 构建与测试 + Android/HarmonyOS x86_64/arm64 (ubuntu-24.04)
     timeout-minutes: 150
 
     steps:
@@ -476,15 +476,38 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
+      # ── HarmonyOS arm64 ──
+      - name: 🏗️ 编译并校验 HarmonyOS arm64
+        run: |
+          set -euo pipefail
+          cargo +nightly-2026-12-30 build --release --target aarch64-unknown-linux-ohos
+          cp target/aarch64-unknown-linux-ohos/release/libTaiLerDownloader.so TaiLerDownloader_harmony_arm64.so
+          bash scripts/validate_artifact.sh --kind elf --arch arm64 --file TaiLerDownloader_harmony_arm64.so
+
+      - name: 📦 使用 UPX 5.1.1 压缩 HarmonyOS arm64 产物
+        uses: crazy-max/ghaction-upx@835d1b5f38e9e1d41855ba83b41b81f380a53642 # v4.1.0
+        with:
+          version: v5.1.1
+          files: TaiLerDownloader_harmony_arm64.so
+          args: --best --lzma
+
+      - name: 📤 上传 HarmonyOS arm64 产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TaiLerDownloader_harmony_arm64.so
+          path: TaiLerDownloader_harmony_arm64.so
+          retention-days: 30
+          if-no-files-found: error
+
   # ═══════════════════════════════════════════════════════════════
-  #  Linux arm64：原生构建 + 原生测试 + Android arm64/armv7 + HarmonyOS arm64
+  #  Linux arm64：原生构建 + 原生测试 + Android arm64/armv7（HarmonyOS arm64 工具链仅 x86_64，放回 linux-x64）
   #  （按系统+架构一个 job，构建与测试同机完成）
   # ═══════════════════════════════════════════════════════════════
   linux-arm64:
     needs: resolve-deps
     if: ${{ needs.resolve-deps.result == 'success' }}
     runs-on: ubuntu-24.04-arm
-    name: Linux arm64 构建与测试 + Android/HarmonyOS arm (ubuntu-24.04-arm)
+    name: Linux arm64 构建与测试 + Android arm (ubuntu-24.04-arm)
     timeout-minutes: 180
 
     steps:
@@ -787,238 +810,6 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
-      # ── HarmonyOS ──
-      - name: 📥 手动下载并解压 OpenHarmony SDK
-        id: setup-ohos
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          SDK_VERSION="${OHOS_SDK_VERSION}"
-          SDK_DIR="$HOME/ohos-sdk"
-          mkdir -p "$SDK_DIR" && cd "$SDK_DIR"
-
-          echo "📥 从 GitHub mirror 下载 OHOS SDK $SDK_VERSION ..."
-          download_ok=0
-          for attempt in 1 2 3; do
-            rm -f ohos-sdk-windows_linux-public.tar.gz*
-            if gh release download "$SDK_VERSION" \
-              --pattern 'ohos-sdk-windows_linux-public.tar.gz*' \
-              --repo openharmony-rs/ohos-sdk; then
-              download_ok=1
-              break
-            fi
-            echo "⚠️ OHOS SDK 下载失败（第 $attempt 次），10 秒后重试..."
-            sleep 10
-          done
-          if [ "$download_ok" != "1" ]; then
-            echo "::error::OHOS SDK 下载失败"
-            exit 1
-          fi
-
-          # 合并分片文件（如果有）
-          if ls ohos-sdk-windows_linux-public.tar.gz.a? 1>/dev/null 2>&1; then
-            cat ohos-sdk-windows_linux-public.tar.gz.a? > ohos-sdk-windows_linux-public.tar.gz
-            rm -f ohos-sdk-windows_linux-public.tar.gz.a?
-          fi
-
-          # 固定校验和，防止 release 资产被替换
-          echo "${OHOS_SDK_SHA256}  ohos-sdk-windows_linux-public.tar.gz" | sha256sum -c -
-
-          echo "📦 解压 SDK ..."
-          tar -xf ohos-sdk-windows_linux-public.tar.gz
-          rm -f ohos-sdk-windows_linux-public.tar.gz*
-
-          echo "🔍 探测 SDK 目录结构 ..."
-          find "$SDK_DIR" -maxdepth 4 -type d | head -20
-
-          LINUX_DIR=$(find "$SDK_DIR" -maxdepth 3 -type d -name "linux" | head -1)
-          if [ -z "$LINUX_DIR" ]; then
-            echo "::error::找不到 linux 目录"
-            find "$SDK_DIR" -maxdepth 4 -type d | head -30
-            exit 1
-          fi
-          echo "✅ LINUX_DIR=$LINUX_DIR"
-
-          rm -rf "$(dirname "$LINUX_DIR")/windows" "$(dirname "$LINUX_DIR")/ohos" 2>/dev/null || :
-
-          if ls "$LINUX_DIR"/*.zip 1>/dev/null 2>&1; then
-            echo "📦 解压 native zip 包 ..."
-            for z in "$LINUX_DIR"/*.zip; do
-              echo "  -> $(basename "$z")"
-              unzip -qo "$z" -d "$LINUX_DIR"
-              rm -f "$z"
-            done
-          fi
-
-          ls -la "$LINUX_DIR/" || :
-
-          if [ -d "$LINUX_DIR/native" ]; then
-            OHOS_NDK="$LINUX_DIR/native"
-          else
-            OHOS_NDK=$(find "$LINUX_DIR" -maxdepth 2 -type d -name "native" | head -1)
-          fi
-
-          if [ -z "$OHOS_NDK" ] || [ ! -d "$OHOS_NDK" ]; then
-            echo "::error::找不到 native 目录"
-            find "$LINUX_DIR" -maxdepth 3 -type d | head -30
-            exit 1
-          fi
-
-          echo "✅ OHOS_NDK_HOME=$OHOS_NDK"
-          ls -la "$OHOS_NDK/build/cmake/" 2>/dev/null || echo "⚠️ cmake 目录不存在"
-          ls -la "$OHOS_NDK/llvm/bin/" 2>/dev/null | head -5 || echo "⚠️ llvm/bin 目录不存在"
-
-          echo "ohos-ndk-home=$OHOS_NDK" >> $GITHUB_OUTPUT
-
-      - name: 🦀 安装 Rust nightly (OHOS 支持，固定日期)
-        uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
-        with:
-          toolchain: nightly-2026-12-30
-          targets: |
-            aarch64-unknown-linux-ohos
-            x86_64-unknown-linux-ohos
-
-      - name: 🔧 配置 OHOS 交叉工具链 (clang wrapper + cargo config)
-        env:
-          OHOS_NDK_HOME: ${{ steps.setup-ohos.outputs.ohos-ndk-home }}
-        run: |
-          set -euo pipefail
-          echo "OHOS_NDK_HOME=$OHOS_NDK_HOME"
-          ls -la "$OHOS_NDK_HOME/build/cmake/" 2>/dev/null || echo "Listing NDK..."
-
-          NDK_LLVM="$OHOS_NDK_HOME/llvm"
-          SYSROOT="$OHOS_NDK_HOME/sysroot"
-
-          # ===== 修复: OHOS 用 libc++ (LLVM) 而非 libstdc++ (GNU) =====
-          # boring-sys2 等 crate 链接时传 -lstdc++，OHOS sysroot 里没有
-          for ARCH_DIR in aarch64-linux-ohos x86_64-linux-ohos; do
-            LIB_DIR="$SYSROOT/usr/lib/$ARCH_DIR"
-            if [ -d "$LIB_DIR" ]; then
-              echo "🔗 修复 $ARCH_DIR: libstdc++ → libc++"
-              if [ -f "$LIB_DIR/libc++.so" ] && [ ! -f "$LIB_DIR/libstdc++.so" ]; then
-                ln -sf libc++.so "$LIB_DIR/libstdc++.so"
-              fi
-              if [ -f "$LIB_DIR/libc++_static.a" ] && [ ! -f "$LIB_DIR/libstdc++.a" ]; then
-                ln -sf libc++_static.a "$LIB_DIR/libstdc++.a"
-              elif [ -f "$LIB_DIR/libc++.a" ] && [ ! -f "$LIB_DIR/libstdc++.a" ]; then
-                ln -sf libc++.a "$LIB_DIR/libstdc++.a"
-              fi
-              ls -la "$LIB_DIR"/libstdc++* "$LIB_DIR"/libc++* 2>/dev/null || :
-            else
-              echo "⚠️  $LIB_DIR 不存在，尝试搜索..."
-              find "$SYSROOT" -name "libc++*" -type f 2>/dev/null | head -5
-            fi
-          done
-
-          mkdir -p "$HOME/.ohos-wrappers"
-
-          # aarch64 clang wrapper (含 -lstdc++ → -lc++ 替换)
-          cat > "$HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang.sh" << 'WRAPPER'
-          #!/bin/bash
-          ARGS=()
-          for arg in "$@"; do
-            if [ "$arg" = "-lstdc++" ]; then ARGS+=("-lc++")
-            else ARGS+=("$arg"); fi
-          done
-          exec "PLACEHOLDER_LLVM/bin/clang" --target=aarch64-linux-ohos --sysroot="PLACEHOLDER_SYSROOT" "${ARGS[@]}"
-          WRAPPER
-          sed -i "s|PLACEHOLDER_LLVM|$NDK_LLVM|g; s|PLACEHOLDER_SYSROOT|$SYSROOT|g" "$HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang.sh"
-          chmod +x "$HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang.sh"
-
-          # x86_64 clang wrapper
-          cat > "$HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang.sh" << 'WRAPPER'
-          #!/bin/bash
-          ARGS=()
-          for arg in "$@"; do
-            if [ "$arg" = "-lstdc++" ]; then ARGS+=("-lc++")
-            else ARGS+=("$arg"); fi
-          done
-          exec "PLACEHOLDER_LLVM/bin/clang" --target=x86_64-linux-ohos --sysroot="PLACEHOLDER_SYSROOT" "${ARGS[@]}"
-          WRAPPER
-          sed -i "s|PLACEHOLDER_LLVM|$NDK_LLVM|g; s|PLACEHOLDER_SYSROOT|$SYSROOT|g" "$HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang.sh"
-          chmod +x "$HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang.sh"
-
-          # aarch64 C++ wrapper
-          cat > "$HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang++.sh" << 'WRAPPER'
-          #!/bin/bash
-          ARGS=()
-          for arg in "$@"; do
-            if [ "$arg" = "-lstdc++" ]; then ARGS+=("-lc++")
-            else ARGS+=("$arg"); fi
-          done
-          exec "PLACEHOLDER_LLVM/bin/clang++" --target=aarch64-linux-ohos --sysroot="PLACEHOLDER_SYSROOT" "${ARGS[@]}"
-          WRAPPER
-          sed -i "s|PLACEHOLDER_LLVM|$NDK_LLVM|g; s|PLACEHOLDER_SYSROOT|$SYSROOT|g" "$HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang++.sh"
-          chmod +x "$HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang++.sh"
-
-          # x86_64 C++ wrapper
-          cat > "$HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang++.sh" << 'WRAPPER'
-          #!/bin/bash
-          ARGS=()
-          for arg in "$@"; do
-            if [ "$arg" = "-lstdc++" ]; then ARGS+=("-lc++")
-            else ARGS+=("$arg"); fi
-          done
-          exec "PLACEHOLDER_LLVM/bin/clang++" --target=x86_64-linux-ohos --sysroot="PLACEHOLDER_SYSROOT" "${ARGS[@]}"
-          WRAPPER
-          sed -i "s|PLACEHOLDER_LLVM|$NDK_LLVM|g; s|PLACEHOLDER_SYSROOT|$SYSROOT|g" "$HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang++.sh"
-          chmod +x "$HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang++.sh"
-
-          # 配置 Cargo linker + ar
-          mkdir -p .cargo
-          cat > .cargo/config.toml << CARGO_CFG
-          [target.aarch64-unknown-linux-ohos]
-          ar = "llvm-ar"
-          linker = "$HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang.sh"
-
-          [target.x86_64-unknown-linux-ohos]
-          ar = "llvm-ar"
-          linker = "$HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang.sh"
-          CARGO_CFG
-
-          # 设置 CC/CXX/AR/RANLIB/CMAKE_TOOLCHAIN 给后续构建步骤
-          {
-            echo "CC=$NDK_LLVM/bin/clang"
-            echo "CXX=$NDK_LLVM/bin/clang++"
-            echo "CC_aarch64_unknown_linux_ohos=$HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang.sh"
-            echo "CXX_aarch64_unknown_linux_ohos=$HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang++.sh"
-            echo "CC_x86_64_unknown_linux_ohos=$HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang.sh"
-            echo "CXX_x86_64_unknown_linux_ohos=$HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang++.sh"
-            echo "AR_aarch64_unknown_linux_ohos=$NDK_LLVM/bin/llvm-ar"
-            echo "AR_x86_64_unknown_linux_ohos=$NDK_LLVM/bin/llvm-ar"
-            echo "RANLIB_aarch64_unknown_linux_ohos=$NDK_LLVM/bin/llvm-ranlib"
-            echo "RANLIB_x86_64_unknown_linux_ohos=$NDK_LLVM/bin/llvm-ranlib"
-            echo "CMAKE_TOOLCHAIN_FILE_aarch64_unknown_linux_ohos=$OHOS_NDK_HOME/build/cmake/ohos.toolchain.cmake"
-            echo "CMAKE_TOOLCHAIN_FILE_x86_64_unknown_linux_ohos=$OHOS_NDK_HOME/build/cmake/ohos.toolchain.cmake"
-            echo "CXXSTDLIB=c++"
-            echo "OHOS_NDK_HOME=$OHOS_NDK_HOME"
-          } >> "$GITHUB_ENV"
-          echo "$NDK_LLVM/bin" >> "$GITHUB_PATH"
-
-      # ── HarmonyOS arm64 ──
-      - name: 🏗️ 编译并校验 HarmonyOS arm64
-        run: |
-          set -euo pipefail
-          cargo +nightly-2026-12-30 build --release --target aarch64-unknown-linux-ohos
-          cp target/aarch64-unknown-linux-ohos/release/libTaiLerDownloader.so TaiLerDownloader_harmony_arm64.so
-          bash scripts/validate_artifact.sh --kind elf --arch arm64 --file TaiLerDownloader_harmony_arm64.so
-
-      - name: 📦 使用 UPX 5.1.1 压缩 HarmonyOS arm64 产物
-        uses: crazy-max/ghaction-upx@835d1b5f38e9e1d41855ba83b41b81f380a53642 # v4.1.0
-        with:
-          version: v5.1.1
-          files: TaiLerDownloader_harmony_arm64.so
-          args: --best --lzma
-
-      - name: 📤 上传 HarmonyOS arm64 产物
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: TaiLerDownloader_harmony_arm64.so
-          path: TaiLerDownloader_harmony_arm64.so
-          retention-days: 30
-          if-no-files-found: error
 
   # ═══════════════════════════════════════════════════════════════
   #  Windows x64：原生构建 + 原生测试
