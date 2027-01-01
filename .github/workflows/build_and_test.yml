@@ -1070,10 +1070,9 @@ jobs:
     if: ${{ needs.resolve-deps.result == 'success' }}
     runs-on: ubuntu-latest
     name: Apple lane 门禁 (cancelled 自动重排 / failure 阻断)
-    # 时间预算：单次尝试最坏 15m arm64 排队被 cancelled/abandoned + 75m 原生 job 超时 = 90m
-    # （或 15m 排队 + 60m Intel fallback = 75m，均不超过 90m）；3 次尝试 270m；
-    # 叠加每次准备与轮询开销，轮询上限 345m，job timeout 360m（GitHub 6 小时硬上限），
-    # 覆盖「3 次 ×（15m 排队 + 原生 job 超时）」，不让 gate 自身先超时。
+    # 时间预算：重排只 rerun 同一次 Apple run 的 macos-arm64 job（最多 3 次，不新建整条 run）；
+    # macos-x86_64 与 Intel fallback 串行。最坏单次 15m 排队 + 75m 原生 job 超时（或 x86 45m + fallback 60m）；
+    # 叠加轮询开销，轮询上限 345m，job timeout 360m（GitHub 6 小时硬上限），不让 gate 自身先超时。
     timeout-minutes: 360
     permissions:
       contents: read
@@ -1247,11 +1246,69 @@ jobs:
           selftest_expect_fail "门禁自检-x86 failure" success failure success skipped
           echo "✅ 门禁判定自检通过：仅原生成功才直接通过，fallback 成功仅记录产物并继续重排，双 cancelled 容忍，failure/timed_out/异常阻断"
 
+          merge_job_attempts() {
+            python3 -c '
+          import sys
+          latest = {}
+          for line in sys.stdin:
+              parts = line.rstrip("\n").split("\t")
+              if len(parts) < 5:
+                  continue
+              name, conclusion, attempt, jid, status = parts[:5]
+              if conclusion in ("", "null"):
+                  conclusion = status or "unknown"
+              try:
+                  att = int(attempt)
+              except ValueError:
+                  att = 1
+              try:
+                  jid_n = int(jid)
+              except ValueError:
+                  jid_n = 0
+              prev = latest.get(name)
+              if prev is None or att > prev[1] or (att == prev[1] and jid_n > prev[2]):
+                  latest[name] = (conclusion, att, jid_n)
+          for name in sorted(latest):
+              print(f"{name}|{latest[name][0]}")
+          '
+          }
+
+          fetch_run_jobs() {
+            local run_id="$1" out="$2"
+            # 同一次 run 可能包含多个 attempt（单 job 重跑）；filter=all 后按 job 名取最新 attempt/最新 id 的有效结论
+            gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs?per_page=100&filter=all" --paginate \
+              --jq '.jobs[] | [.name, (.conclusion // ""), ((.run_attempt // 1) | tostring), (.id | tostring), (.status // "")] | @tsv' \
+              | merge_job_attempts > "$out"
+          }
+
+          latest_arm64_job_sig() {
+            local run_id="$1"
+            gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs?per_page=100&filter=all" --paginate \
+              --jq '[.jobs[] | select((.name | startswith("macOS arm64")) and ((.name | contains("回退")) | not) and ((.name | contains("fallback")) | not))] | sort_by([(.run_attempt // 1), .id]) | last | [(.id | tostring), (.status // ""), (.conclusion // ""), (.started_at // ""), (.completed_at // "")] | join("|")'
+          }
+
+          # 门禁自检：同一 run 重跑 macos-arm64 后，取最新 attempt 的有效结论（arm64=success, fallback=skipped）
+          MERGED_TEST_FILE="$(mktemp)"
+          printf '准备临时 Cargo.lock\tsuccess\t1\t11\tcompleted\nmacOS x86_64 构建与测试 (macos-26-intel)\tsuccess\t1\t12\tcompleted\nmacOS arm64 + iOS 构建与测试 (macos-26)\tcancelled\t1\t13\tcompleted\nmacOS arm64 + iOS 回退交叉构建 (macos-26-intel fallback)\tsuccess\t1\t14\tcompleted\nmacOS arm64 + iOS 构建与测试 (macos-26)\tsuccess\t2\t23\tcompleted\nmacOS arm64 + iOS 回退交叉构建 (macos-26-intel fallback)\tskipped\t2\t24\tcompleted\n' | merge_job_attempts > "$MERGED_TEST_FILE"
+          if ! classify_jobs "门禁自检-同run重跑后的有效job合并" < "$MERGED_TEST_FILE" >/dev/null 2>&1; then
+            rm -f "$MERGED_TEST_FILE"
+            echo "::error::门禁自检失败：同一 run 重跑后的有效 job 合并不应判定失败"
+            exit 1
+          fi
+          if [ "${CLASSIFY_NATIVE_OK:-0}" -ne 1 ] || [ "${CLASSIFY_FALLBACK:-}" != "skipped" ]; then
+            rm -f "$MERGED_TEST_FILE"
+            echo "::error::门禁自检失败：同 run 重跑合并后应得到 native_ok=1/fallback=skipped，实际 native_ok=${CLASSIFY_NATIVE_OK:-?} fallback=${CLASSIFY_FALLBACK:-?}"
+            exit 1
+          fi
+          rm -f "$MERGED_TEST_FILE"
+          echo "✅ 门禁重跑自检通过：同 run 重跑后按最新 attempt 归并有效 job 结论"
+
           OVERALL_DEADLINE=$(( $(date +%s) + 20700 ))
           MAIN_CREATED_AT=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" --jq .created_at)
           FINAL_RUN_ID=""
           NATIVE_RUN_ID=""
           FALLBACK_RUN_ID=""
+          RUN_ID=""
           ATTEMPT=1
 
           while [ "$ATTEMPT" -le 3 ]; do
@@ -1265,21 +1322,12 @@ jobs:
                   exit 1
                 fi
               fi
-            else
-              echo "准备重排：第 ${ATTEMPT}/3 次尝试（上一轮仅 cancelled 且无 failure/timed_out）"
-              if ! gh workflow run apple_build.yml --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH" \
-                -f source_run_id="$SOURCE_RUN_ID" -f checkout_ref="$CHECKOUT_REF" -f attempt="$ATTEMPT"; then
-                echo "::error::Apple 第 ${ATTEMPT}/3 次重排触发失败（API 拒绝/权限不足/run 状态不允许）"
-                exit 1
-              fi
-            fi
 
-            RUN_ID=""
-            for wait in $(seq 1 36); do
-              if [ "$ATTEMPT" -eq 1 ] && [ "$GITHUB_EVENT_NAME" != "workflow_dispatch" ]; then
-                RUN_ID=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow apple_build.yml --limit 30 \
-                  --json databaseId,createdAt,displayTitle,event,headSha \
-                  | python3 -c '
+              for wait in $(seq 1 36); do
+                if [ "$GITHUB_EVENT_NAME" != "workflow_dispatch" ]; then
+                  RUN_ID=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow apple_build.yml --limit 30 \
+                    --json databaseId,createdAt,displayTitle,event,headSha \
+                    | python3 -c '
           import sys, json, datetime
           event, run_id, sha, main_created = sys.argv[1:5]
           fmt = "%Y-%m-%dT%H:%M:%SZ"
@@ -1296,22 +1344,62 @@ jobs:
           cands.sort()
           print(cands[-1][1] if cands else "")
           ' "$GITHUB_EVENT_NAME" "$SOURCE_RUN_ID" "$GITHUB_SHA" "$MAIN_CREATED_AT")
-              else
-                RUN_ID=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow apple_build.yml --limit 30 \
-                  --json databaseId,displayTitle \
-                  | python3 -c 'import sys,json; target=sys.argv[1]; runs=json.load(sys.stdin); m=[r["databaseId"] for r in runs if r.get("displayTitle")==target]; print(m[0] if m else "")' \
-                    "Apple build (${SOURCE_RUN_ID}) attempt ${ATTEMPT}")
+                else
+                  RUN_ID=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow apple_build.yml --limit 30 \
+                    --json databaseId,displayTitle \
+                    | python3 -c 'import sys,json; target=sys.argv[1]; runs=json.load(sys.stdin); m=[r["databaseId"] for r in runs if r.get("displayTitle")==target]; print(m[0] if m else "")' \
+                      "Apple build (${SOURCE_RUN_ID}) attempt 1")
+                fi
+                [ -n "$RUN_ID" ] && break
+                echo "等待第 1/3 次 Apple run 创建（第 ${wait} 次）..."
+                sleep 5
+              done
+              [ -n "$RUN_ID" ] || { echo "::error::未找到 Apple 第 1/3 次尝试的 run"; exit 1; }
+              echo "第 1/3 次尝试 Apple run: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}"
+            else
+              echo "准备重排：第 ${ATTEMPT}/3 次尝试只 rerun 同一个 Apple run 的 macos-arm64 job（不新建整条 run）"
+              PREV_SIG=$(latest_arm64_job_sig "$RUN_ID" || true)
+              ARM64_JOB_ID="${PREV_SIG%%|*}"
+              if [ -z "$ARM64_JOB_ID" ] || [ "$ARM64_JOB_ID" = "null" ]; then
+                echo "::error::Apple 第 ${ATTEMPT}/3 次重排前未找到 macos-arm64 job（run=${RUN_ID}）"
+                exit 1
               fi
-              [ -n "$RUN_ID" ] && break
-              echo "等待第 ${ATTEMPT}/3 次 Apple run 创建（第 ${wait} 次）..."
-              sleep 5
-            done
-            [ -n "$RUN_ID" ] || { echo "::error::未找到 Apple 第 ${ATTEMPT}/3 次尝试的 run"; exit 1; }
-            echo "第 ${ATTEMPT}/3 次尝试 Apple run: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}"
+              echo "重排目标：run=${RUN_ID}, macos-arm64 job_id=${ARM64_JOB_ID}, 重跑前状态=${PREV_SIG#*|}"
+              if ! gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/jobs/${ARM64_JOB_ID}/rerun" \
+                -H "Accept: application/vnd.github+json" >/dev/null; then
+                echo "::error::Apple 第 ${ATTEMPT}/3 次重排调用 rerun job ${ARM64_JOB_ID} API 失败"
+                exit 1
+              fi
+              RERUN_STARTED=0
+              for wait in $(seq 1 36); do
+                RUN_STATUS_NOW=$(gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" --json status --jq .status)
+                CUR_SIG=$(latest_arm64_job_sig "$RUN_ID" || true)
+                if [ "$RUN_STATUS_NOW" != "completed" ] || [ "$CUR_SIG" != "$PREV_SIG" ]; then
+                  RERUN_STARTED=1
+                  echo "已观察到重跑开始：run_status=${RUN_STATUS_NOW}, job_sig=${CUR_SIG#*|}"
+                  break
+                fi
+                echo "等待 macos-arm64 重跑启动（第 ${wait} 次）..."
+                sleep 5
+              done
+              if [ "$RERUN_STARTED" -ne 1 ]; then
+                echo "::error::Apple 第 ${ATTEMPT}/3 次重排已调用 rerun job，但 180 秒内未观察到新执行开始"
+                exit 1
+              fi
+            fi
 
             while :; do
               STATUS=$(gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" --json status --jq .status)
-              [ "$STATUS" = "completed" ] && break
+              if [ "$STATUS" = "completed" ]; then
+                if [ "$ATTEMPT" -eq 1 ]; then
+                  break
+                fi
+                ARM64_STATE=$(latest_arm64_job_sig "$RUN_ID" || true)
+                ARM64_STATUS=$(printf '%s' "$ARM64_STATE" | cut -d'|' -f2)
+                if [ "$ARM64_STATUS" = "completed" ] && [ "$ARM64_STATE" != "$PREV_SIG" ]; then
+                  break
+                fi
+              fi
               if [ "$(date +%s)" -ge "$OVERALL_DEADLINE" ]; then
                 echo "::error::等待 Apple 第 ${ATTEMPT}/3 次尝试完成超时（总等待预算 345 分钟已用尽）"
                 exit 1
@@ -1322,8 +1410,7 @@ jobs:
             echo "第 ${ATTEMPT}/3 次尝试 run ${RUN_ID} 完成: conclusion=${RUN_CONCLUSION}"
 
             JOBS_FILE="$(mktemp)"
-            gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/jobs?per_page=100" --paginate \
-              --jq '.jobs[] | "\(.name)|\(.conclusion)"' > "$JOBS_FILE"
+            fetch_run_jobs "$RUN_ID" "$JOBS_FILE"
             if [ ! -s "$JOBS_FILE" ]; then
               rm -f "$JOBS_FILE"
               echo "::error::Apple 第 ${ATTEMPT}/3 次尝试 run 未返回任何 job"
@@ -1341,22 +1428,23 @@ jobs:
               FALLBACK_RUN_ID="$RUN_ID"
             fi
 
-            if [ "${CLASSIFY_NATIVE_OK:-0}" -eq 1 ] && [ "${CLASSIFY_CANCELLED:-0}" -eq 0 ]; then
+            # 原生 arm64 成功即通过（其他 job 的 cancelled 容忍）；fallback 成功不提前结束，继续重排原生直到 3 次用尽
+            if [ "${CLASSIFY_NATIVE_OK:-0}" -eq 1 ]; then
               rm -f "$JOBS_FILE"
-              echo "✅ Apple lane 第 ${ATTEMPT}/3 次尝试通过：arm64 原生 job 成功，且无 failure/timed_out/cancelled"
+              echo "✅ Apple lane 第 ${ATTEMPT}/3 次尝试通过：arm64 原生 job 成功（cancelled 按约定容忍），采用原生产物"
               FINAL_RUN_ID="$NATIVE_RUN_ID"
               break
             fi
 
             if [ "${CLASSIFY_CANCELLED:-0}" -eq 1 ]; then
-              echo "第 ${ATTEMPT}/3 次尝试判定为 cancelled（无 failure/timed_out）；arm64=${CLASSIFY_ARM64}, fallback=${CLASSIFY_FALLBACK}；该次各 job 结论:"
+              echo "第 ${ATTEMPT}/3 次尝试判定为 cancelled（无 failure/timed_out）；arm64=${CLASSIFY_ARM64}, fallback=${CLASSIFY_FALLBACK}；该次各 job 有效结论:"
               cat "$JOBS_FILE"
               rm -f "$JOBS_FILE"
               if [ "$ATTEMPT" -lt 3 ]; then
-                if [ "${CLASSIFY_NATIVE_OK:-0}" -eq 0 ] && [ "${CLASSIFY_FALLBACK_OK:-0}" -eq 1 ]; then
-                  echo "第 ${ATTEMPT}/3 次尝试：回退已成功产出产物，但 arm64 原生未成功；按规则不提前判定通过，继续重排为第 $((ATTEMPT+1))/3 次"
+                if [ "${CLASSIFY_FALLBACK_OK:-0}" -eq 1 ]; then
+                  echo "第 ${ATTEMPT}/3 次尝试：回退产物已生成，但 arm64 原生未成功；按规则不提前判定通过，继续 rerun macos-arm64 为第 $((ATTEMPT+1))/3 次"
                 else
-                  echo "第 ${ATTEMPT}/3 次尝试仅 cancelled，无真实失败，准备自动重排为第 $((ATTEMPT+1))/3 次"
+                  echo "第 ${ATTEMPT}/3 次尝试仅 cancelled，无真实失败，准备 rerun macos-arm64 为第 $((ATTEMPT+1))/3 次"
                 fi
                 ATTEMPT=$((ATTEMPT+1))
                 continue

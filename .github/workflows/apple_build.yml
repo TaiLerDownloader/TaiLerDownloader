@@ -31,7 +31,8 @@ permissions:
   actions: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.source_run_id || github.event_name }}
+  # 并发组按 ref 对齐：同一 ref 的新触发取消旧 run，不同 ref 互不取消/叠加；tag 不取消
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
@@ -269,6 +270,7 @@ jobs:
           path: TaiLerDownloader_arm64.dylib
           retention-days: 30
           if-no-files-found: error
+          overwrite: true
 
       # ── 2/3: iOS device ──
       - name: 🏗️ [2/3] 编译 iOS device (aarch64-apple-ios)
@@ -303,6 +305,7 @@ jobs:
           path: TaiLerDownloader_ios_arm64_device.dylib
           retention-days: 30
           if-no-files-found: error
+          overwrite: true
 
       # ── 3/3: iOS simulator ──
       - name: 🏗️ [3/3] 编译 iOS simulator (aarch64-apple-ios-sim)
@@ -337,6 +340,7 @@ jobs:
           path: TaiLerDownloader_ios_arm64_simulator.dylib
           retention-days: 30
           if-no-files-found: error
+          overwrite: true
 
       # ── 原生测试（同一 arm64 job 内直接执行） ──
       - name: 🐍 安装 Python
@@ -378,9 +382,11 @@ jobs:
   #  （产物名与主 job 一致，逐个校验架构与符号，不跑 arm64 运行时测试）
   # ═══════════════════════════════════════════════════════════════
   macos-arm64-fallback:
-    needs: macos-arm64
+    # 与 macos-x86_64 同在 macos-26-intel，串行等待其完成，避免两个 job 同时占用 Intel runner
+    needs: [macos-arm64, macos-x86_64]
+    # 仅当 workflow run 本身未被取消（!cancelled()）且 arm64 因排队被 cancelled/abandoned 时才回退；
     # 注意：runner 排队超时被取消时，API conclusion 为 cancelled，但 needs.result 为 abandoned（GitHub 未文档化取值）
-    if: ${{ always() && (needs.macos-arm64.result == 'cancelled' || needs.macos-arm64.result == 'abandoned') }}
+    if: ${{ always() && !cancelled() && (needs.macos-arm64.result == 'cancelled' || needs.macos-arm64.result == 'abandoned') }}
     runs-on: macos-26-intel
     name: macOS arm64 + iOS 回退交叉构建 (macos-26-intel fallback)
     timeout-minutes: 60
