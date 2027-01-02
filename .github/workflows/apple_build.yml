@@ -53,13 +53,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           SOURCE_RUN_ID="$INPUT_SOURCE_RUN_ID"
           if [ -z "$SOURCE_RUN_ID" ]; then
             for attempt in $(seq 1 30); do
               SOURCE_RUN_ID=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow build_and_test.yml \
-                --commit "$GITHUB_SHA" --event "$GITHUB_EVENT_NAME" --limit 20 \
+                --commit "$PR_HEAD_SHA" --event "$GITHUB_EVENT_NAME" --limit 20 \
                 --json databaseId,createdAt \
                 | python3 -c 'import sys,json; runs=json.load(sys.stdin); runs.sort(key=lambda r: r["createdAt"], reverse=True); print(runs[0]["databaseId"] if runs else "")')
               [ -n "$SOURCE_RUN_ID" ] && break
