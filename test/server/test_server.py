@@ -161,6 +161,7 @@ class _TestHTTPServer(ThreadingHTTPServer):
         self.request_log: list[dict[str, Any]] = []
         self.log_lock = threading.Lock()
         self.stop_event = threading.Event()
+        self.flaky_counts: dict[str, int] = {}
 
 
 class RangeRequestHandler(BaseHTTPRequestHandler):
@@ -330,10 +331,61 @@ class RangeRequestHandler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self._record_request()
         path = urlparse(self.path).path
+        if path in ("/empty", "/redirect-same", "/redirect-file", "/redirect-cross"):
+            if path == "/empty":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if path == "/redirect-same":
+                self.send_response(302)
+                self.send_header("Location", "/auth/tiny_1kb.bin")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if path == "/redirect-file":
+                self.send_response(302)
+                self.send_header("Location", "file:///etc/passwd")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            from urllib.parse import parse_qs
+            ports = parse_qs(urlparse(self.path).query).get("port", [])
+            try:
+                target_port = int(ports[0])
+                assert 0 < target_port < 65536
+            except (IndexError, ValueError, AssertionError):
+                self.send_error(400, "Bad port")
+                return
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{target_port}/file.bin")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if self._handle_meta4_special(path, head_only=True):
             return
         if path == "/stall":
             self._serve_stall(head_only=True)
+            return
+        if path.startswith("/huge/"):
+            # 声明超过安全上限的远端文件大小，用于验证程序在创建文件前拒绝超限文件
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str((1 << 50) + 1))
+            self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
+            return
+        if path.startswith("/oversize/"):
+            # HEAD 声明 1024 字节，但 GET 实际返回 4096 字节
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", "1024")
+            self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
+            return
+        if path == "/slowheaders":
+            self.server.stop_event.wait(30)
             return
 
         ignore_range = False
@@ -346,6 +398,8 @@ class RangeRequestHandler(BaseHTTPRequestHandler):
         elif path.startswith("/no-range/"):
             ignore_range = True
             path = path[len("/no-range"):]
+        elif path.startswith("/flaky/"):
+            path = path[len("/flaky"):]
         elif path.startswith("/h3fake/"):
             path = path[len("/h3fake"):]
             extra_headers = {"Alt-Svc": 'h3=":443"; ma=86400'}
@@ -364,6 +418,55 @@ class RangeRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self._record_request()
         path = urlparse(self.path).path
+        if path.startswith("/flaky/"):
+            # 首次 GET 返回 500（用于重试测试），后续正常提供文件
+            with self.server.log_lock:
+                count = self.server.flaky_counts.get(path, 0) + 1
+                self.server.flaky_counts[path] = count
+            if count == 1:
+                self.send_response(500)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            path = path[len("/flaky"):]
+            filepath = self._resolve_path(path)
+            if filepath is None:
+                self.send_error(404, "File not found")
+                return
+            self._serve_file(filepath, head_only=False, ignore_range=False, extra_headers=None)
+            return
+        if path in ("/empty", "/redirect-same", "/redirect-file", "/redirect-cross"):
+            if path == "/empty":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if path == "/redirect-same":
+                self.send_response(302)
+                self.send_header("Location", "/auth/tiny_1kb.bin")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if path == "/redirect-file":
+                self.send_response(302)
+                self.send_header("Location", "file:///etc/passwd")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            from urllib.parse import parse_qs
+            ports = parse_qs(urlparse(self.path).query).get("port", [])
+            try:
+                target_port = int(ports[0])
+                assert 0 < target_port < 65536
+            except (IndexError, ValueError, AssertionError):
+                self.send_error(400, "Bad port")
+                return
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{target_port}/file.bin")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
 
         if path == "/manifest.json":
             self._send_json(self.server.manifest)
@@ -372,6 +475,52 @@ class RangeRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/stall":
             self._serve_stall(head_only=False)
+            return
+        if path == "/slowheaders":
+            self.server.stop_event.wait(30)
+            return
+        if path == "/huge_meta4.meta4":
+            # 远大于 Metalink 描述文件上限的响应体，验证服务端不会无限读取
+            size = 5 * 1024 * 1024
+            self.send_response(200)
+            self.send_header("Content-Type", "application/metalink4+xml")
+            self.send_header("Content-Length", str(size))
+            self.end_headers()
+            chunk = b" " * 65536
+            try:
+                for _ in range(size // len(chunk)):
+                    self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if path.startswith("/huge/"):
+            total = (1 << 50) + 1
+            if self.headers.get("Range"):
+                self.send_response(206)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", "1")
+                self.send_header("Content-Range", f"bytes 0-0/{total}")
+                self.end_headers()
+                try:
+                    self.wfile.write(b"\0")
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(total))
+                self.end_headers()
+            return
+        if path.startswith("/oversize/"):
+            data = b"X" * 4096
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
             return
 
         ignore_range = False

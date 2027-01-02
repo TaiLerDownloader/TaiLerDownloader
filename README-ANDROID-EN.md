@@ -12,9 +12,9 @@ This project supports building Android dynamic libraries (.so) on Windows, Linux
    ```
 
 2. **Android NDK**
-   - Windows: `C:\Users\YourName\AppData\Local\Android\Sdk\ndk\26.1.10909125`
-   - Linux: `~/Android/Sdk/ndk/26.1.10909125`
-   - macOS: `~/Library/Android/sdk/ndk/26.1.10909125`
+   - Windows: `C:\Users\YourName\AppData\Local\Android\Sdk\ndk\30.0.16248370`
+   - Linux: `~/Android/Sdk/ndk/30.0.16248370`
+   - macOS: `~/Library/Android/sdk/ndk/30.0.16248370`
    - Modify paths in `.cargo/config.toml` if needed
 
 3. **Add Android Build Targets**
@@ -51,7 +51,7 @@ build-android.bat x86_64
 build-all-android.bat
 ```
 
-Output files are in `jniLibs\{arch}\libTTHSD.so`
+Output files are in `jniLibs\{arch}\libTaiLerDownloader.so`
 
 #### Linux / macOS System
 
@@ -93,7 +93,7 @@ chmod +x build-all-android.sh
 ./build-all-android.sh
 ```
 
-Output files are in `jniLibs/{arch}/libTTHSD.so`
+Output files are in `jniLibs/{arch}/libTaiLerDownloader.so`
 
 #### Method 2: Using cargo-ndk (Cross-platform, More Flexible)
 
@@ -131,7 +131,7 @@ cp .cargo/config-macos.toml .cargo/config.toml
 # Build arm64-v8a
 cargo build --target aarch64-linux-android --release --features android
 
-# Output file: target\aarch64-linux-android\release\libTTHSD.so
+# Output file: target\aarch64-linux-android\release\libTaiLerDownloader.so
 ```
 
 ### Using in Android Project
@@ -147,7 +147,7 @@ cargo build --target aarch64-linux-android --release --features android
 
    class TTHSDLibrary {
        init {
-           System.loadLibrary("TTHSD")
+           System.loadLibrary("TaiLerDownloader")
        }
 
        // Declare native methods
@@ -196,7 +196,7 @@ cargo build --target aarch64-linux-android --release --features android
 # Build Windows dynamic library
 cargo build --release
 
-# Output file: target\release\TTHSD.dll
+# Output file: target\release\TaiLerDownloader.dll
 ```
 
 ### Build Other Platforms

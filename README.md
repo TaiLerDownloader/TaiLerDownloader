@@ -170,20 +170,6 @@ cargo ndk --target arm64-v8a --platform 21 build --release --features android
 1. **直接参考项目目录中的：`.github/workflows/build_and_test.yml` GitHub Actions CI 文件**，它带有最完整的华为 OpenHarmony SDK 的下载、环境路径配置以及强制软链接修复流程。
 2. 安装对应目标的 Rust 支持库并替换 C 编译器环境。
 
-## 🔧 行为变更与修复说明（2026-12）
-
-以下为缺陷修复带来的行为语义调整，C ABI / JNI 导出函数签名保持不变：
-
-- **回调线程模型与顺序**：回调统一在独立回调线程中按入队顺序投递（`start → startOne → update/msg/err → endOne → end`）。可在回调中安全调用 `pause_download` / `stop_download` / `get_performance_stats` 等同步导出 API，不再触发运行时重入崩溃。
-- **停止语义**：`stop_download` 立即取消进行中的连接并等待任务清理完成后返回；返回后不再投递该下载器的任何回调事件（不再发送 `Download stopped` 的 `msg` 事件）。
-- **暂停/恢复与断点续传**：`pause_download` 立即停止传输并保留已完成分块；`resume_download` 改为异步立即返回，恢复时按 Range 从已完成偏移继续，且不会重复发送 `start` / `startOne`。不再对目标文件做全量预分配，下载中文件大小逐步增长。
-- **请求配置生效**：自定义 `user_agent` 与全局/任务级 `headers` 同时应用于 HEAD、GET、Range 请求与 HTTP/3 探测；HEAD 失败时回退 Range GET。`set_speed_limit`（HTTP 下载全局限速）与 `set_proxy`（HTTP/Metalink/ED2K 及 HTTP 回退路径）实际生效；未设置代理时忽略系统环境代理（直连）。
-- **参数校验**：`thread_count <= 0` 归一化为 CPU 核数 × 2，`chunk_size_mb <= 0` 归一化为 10MB，不再出现除零 panic。
-- **HTTP 数据完整性**：校验 Range 响应的 `206` 与 `Content-Range`；服务器忽略 Range 时自动回退单连接全量下载。30 秒无数据会触发 `connection stalled` 并进入重试流程。
-- **协议修复**：HTTP/3 修复 QUIC 运行时并在失败时回退 HTTP；Metalink 校验响应状态码、文件大小与哈希，失败时按优先级切换镜像；性能统计与进度事件按下载器实例隔离。
-- **远程回调**：WebSocket / Socket 回调初始化不再依赖调用线程存在 Tokio 运行时，连接失败时静默降级不影响下载；Socket 地址支持 `host:port` 与 `http(s)://host:port/path`。
-- **不存在 ID 的语义**：`pause_download` / `stop_download` 对不存在的 ID 返回 0（Python 封装返回 `True`，幂等）；`resume_download` 对不存在或正在运行的下载器返回 -1（Python 返回 `False`）。
-
 ---
 
 ## 📄 协议

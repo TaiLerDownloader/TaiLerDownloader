@@ -8,8 +8,15 @@ echo   TTHSD Android 全架构构建脚本
 echo ========================================
 echo.
 
-REM 检查 NDK 路径
-set NDK_PATH=C:\Users\sxxyrry_XR\AppData\Local\Android\Sdk\ndk\26.1.10909125
+REM 检查 NDK 路径（与 CI 对齐：ANDROID_NDK_HOME 优先）
+if not defined ANDROID_NDK_VERSION set ANDROID_NDK_VERSION=30.0.16248370
+if defined ANDROID_NDK_HOME (
+    set "NDK_PATH=%ANDROID_NDK_HOME%"
+) else if defined ANDROID_SDK_ROOT (
+    set "NDK_PATH=%ANDROID_SDK_ROOT%\ndk\%ANDROID_NDK_VERSION%"
+) else (
+    set "NDK_PATH=%LOCALAPPDATA%\Android\Sdk\ndk\%ANDROID_NDK_VERSION%"
+)
 if not exist "%NDK_PATH%" (
     echo [错误] 找不到 Android NDK
     echo 请确保已安装 Android NDK

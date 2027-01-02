@@ -167,20 +167,24 @@ class TestP1CoreBehavior:
         assert dl_id > 0
         dl.set_speed_limit(dl_id, 128 * 1024)
         assert dl.start_download_by_id(dl_id)
-        assert _wait_for(lambda: save_path.exists() and save_path.stat().st_size > 0, 5)
+
+        def staging_files():
+            return [p for p in tmp_download_dir.iterdir() if p.name.endswith(".tldpart")]
+
+        # P1-2 起分片写入随机 staging 临时文件，最终目标在原子提交前不出现
+        assert _wait_for(lambda: bool(staging_files()) and max(p.stat().st_size for p in staging_files()) > 0, 5)
 
         start = time.time()
         assert dl.stop_download(dl_id), "停止失败"
         elapsed = time.time() - start
         assert elapsed < 2.0, f"stop_download 耗时过长: {elapsed:.2f}s"
 
-        size_at_stop = save_path.stat().st_size
         events_at_stop = len(events)
         requests_at_stop = len(test_server.request_log)
+        assert not save_path.exists(), "未提交的下载不应产生最终文件"
         time.sleep(1.0)
-        size_after = save_path.stat().st_size if save_path.exists() else 0
-        assert size_after == size_at_stop, f"stop 后文件仍在写入: {size_at_stop} -> {size_after}"
-        assert size_after < 1024 * 1024, "stop 时应尚未下载完成"
+        assert not staging_files(), "stop 后应清理 staging 临时文件"
+        assert not save_path.exists(), "stop 后不应提交最终文件"
         assert len(events) == events_at_stop, f"stop 后仍收到事件: {events[events_at_stop:]}"
         assert len(test_server.request_log) == requests_at_stop, "stop 后仍在发起新请求"
 
@@ -200,15 +204,23 @@ class TestP1CoreBehavior:
         assert dl_id > 0
         dl.set_speed_limit(dl_id, 2 * 1024 * 1024)
         assert dl.start_download_by_id(dl_id)
-        assert _wait_for(lambda: save_path.exists() and save_path.stat().st_size >= 65536, 5)
+
+        def staging_files():
+            return [p for p in tmp_download_dir.iterdir() if p.name.endswith(".tldpart")]
+
+        assert _wait_for(
+            lambda: bool(staging_files()) and max(p.stat().st_size for p in staging_files()) >= 65536,
+            5,
+        )
 
         start = time.time()
         assert dl.pause_download(dl_id), "暂停失败"
         assert time.time() - start < 2.0, "pause 应快速返回"
-        size_at_pause = save_path.stat().st_size
+        size_at_pause = max(p.stat().st_size for p in staging_files())
+        assert not save_path.exists(), "暂停时最终目标不应出现（未原子提交）"
         assert size_at_pause < 10 * 1024 * 1024, "暂停时不应预分配/完成整个文件（问题 17）"
         time.sleep(0.5)
-        assert save_path.stat().st_size == size_at_pause, "pause 后文件仍在增长"
+        assert max(p.stat().st_size for p in staging_files()) == size_at_pause, "pause 后 staging 文件仍在增长"
 
         requests_before_resume = len(test_server.request_log)
         start = time.time()
@@ -218,6 +230,7 @@ class TestP1CoreBehavior:
         expected = str(manifest["large_10mb.bin"]["md5"])
         assert _wait_for_md5(save_path, expected, 20), "恢复后未完成或文件损坏"
         assert md5_file(save_path) == expected
+        assert not staging_files(), "提交完成后应移除 staging 临时文件"
         assert _wait_for(lambda: "end" in events, 5), f"应收到 end 事件: {events}"
         time.sleep(0.1)
 
@@ -295,18 +308,36 @@ class TestP1CoreBehavior:
             dl.stop_download(dl_id)
 
     def test_11_http3_endpoint_and_fallback_to_http(self, tld_instance, base_url, tmp_download_dir, manifest):
-        """问题 11：HTTP/3 可创建 QUIC endpoint，H3 失败时回退 HTTP。"""
+        """明文 http + Alt-Svc 头不会进入 HTTP/3/QUIC（H3 仅对 https 探测），应直接由 HTTP 下载成功。
+
+        真实 QUIC 探测/回退由 Rust 单元测试 test_build_quic_endpoint_succeeds_in_runtime 与
+        Python 网络用例 TestHTTP3Probe（https://）覆盖；此处断言实际路由行为：不因 Alt-Svc 头
+        误入 QUIC 导致 4s 握手超时或错误事件。
+        """
         url = f"{base_url}/h3fake/tiny_1kb.bin"
         save_path = Path(tmp_download_dir / "h3_fallback.bin")
+        errors: list[str] = []
+
+        def callback(event, msg):
+            if event.get("Type") == "err":
+                errors.append(str(msg.get("Error", "")))
+
         dl = tld_instance._dl
-        dl_id = dl.start_download(
+        started = time.time()
+        dl_id = dl.get_downloader(
             urls=[url],
             save_paths=[str(save_path)],
             thread_count=2,
+            callback=callback,
         )
         assert dl_id > 0
+        dl.set_retry_config(dl_id, max_retries=0)
+        assert dl.start_download_by_id(dl_id)
         expected = str(manifest["tiny_1kb.bin"]["md5"])
-        assert _wait_for_md5(save_path, expected, 12), "HTTP/3 握手失败后应回退 HTTP 下载成功"
+        assert _wait_for_md5(save_path, expected, 10), "明文 HTTP（带 Alt-Svc 头）应直接下载成功"
+        elapsed = time.time() - started
+        assert elapsed < 3.0, f"明文 HTTP 不应尝试 QUIC 握手（耗时 {elapsed:.2f}s）"
+        assert not errors, f"不应产生错误事件: {errors}"
         assert md5_file(save_path) == expected
         dl.stop_download(dl_id)
 

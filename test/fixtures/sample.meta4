@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink"
+          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+          xsi:schemaLocation="urn:ietf:params:xml:ns:metalink https://www.metalinker.org/schema/metalink.xsd">
+  <generator>TaiLerDownloader test fixture</generator>
+  <published>2026-12-28T12:00:00Z</published>
+  <file name="ubuntu-24.04.1-desktop-amd64.iso">
+    <size>6291456</size>
+    <hash type="sha-256">e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855</hash>
+    <hash type="md5">d41d8cd98f00b204e9800998ecf8427e</hash>
+    <url priority="1">https://mirror.example.org/ubuntu/ubuntu-24.04.1-desktop-amd64.iso</url>
+    <url priority="2">http://mirror2.example.net/files/ubuntu-24.04.1-desktop-amd64.iso?token=a&amp;b=1</url>
+    <metaurl mediatype="torrent" priority="3">https://mirror.example.org/ubuntu/ubuntu-24.04.1-desktop-amd64.iso.torrent</metaurl>
+    <metaurl mediatype="magnet" priority="4">magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567</metaurl>
+    <pieces length="1048576" type="sha-256">
+      <hash>e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855</hash>
+      <hash>9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08</hash>
+      <hash>60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752</hash>
+      <hash>e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855</hash>
+      <hash>9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08</hash>
+      <hash>60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752</hash>
+    </pieces>
+  </file>
+</metalink>

@@ -41,6 +41,26 @@ impl PerformanceMonitor {
         self.update_speed().await;
     }
 
+    pub fn total_bytes_snapshot(&self) -> i64 {
+        self.total_bytes.load(Ordering::Relaxed)
+    }
+
+    /// 回滚失败重试尝试中累加的字节数，避免 total_bytes 超过总大小
+    pub fn subtract_bytes(&self, bytes: i64) {
+        if bytes > 0 {
+            let mut current = self.total_bytes.load(Ordering::Relaxed);
+            loop {
+                let next = (current - bytes).max(0);
+                match self.total_bytes.compare_exchange_weak(
+                    current, next, Ordering::Relaxed, Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => current = actual,
+                }
+            }
+        }
+    }
+
     pub fn set_total_bytes(&self, bytes: i64) {
         self.total_expected_bytes.store(bytes, Ordering::Relaxed);
     }

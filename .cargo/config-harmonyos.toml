@@ -1,51 +1,12 @@
-# HarmonyOS 交叉编译配置
-# 使用方法: cargo build --config .cargo/config-harmonyos.toml --target <target-triple> --release --features harmonyos
-
-[build]
-# 预编译静态链接 crtbegin 和 crtend
-[target.aarch64-unknown-linux-ohos]
-ar = "%OHOS_NDK%/native/llvm/bin/llvm-ar"
-linker = "%OHOS_NDK%/native/llvm/bin/clang"
-rustflags = [
-    "-C", "link-arg=--target=aarch64-unknown-linux-ohos",
-    "-C", "link-arg=-fuse-ld=lld",
-    "-C", "link-arg=-Wl,--enable-new-dtags",
-    "-C", "link-arg=-Wl,-rpath,/data/local/tmp",
-    "-C", "link-arg=-L%OHOS_NDK%/native/sysroot/usr/lib/aarch64-linux-ohos",
-]
-
-[target.armv7-unknown-linux-ohos]
-ar = "%OHOS_NDK%/native/llvm/bin/llvm-ar"
-linker = "%OHOS_NDK%/native/llvm/bin/clang"
-rustflags = [
-    "-C", "link-arg=--target=armv7-unknown-linux-ohos",
-    "-C", "link-arg=-fuse-ld=lld",
-    "-C", "link-arg=-Wl,--enable-new-dtags",
-    "-C", "link-arg=-Wl,-rpath,/data/local/tmp",
-    "-C", "link-arg=-L%OHOS_NDK%/native/sysroot/usr/lib/arm-linux-ohos",
-]
-
-[target.x86_64-unknown-linux-ohos]
-ar = "%OHOS_NDK%/native/llvm/bin/llvm-ar"
-linker = "%OHOS_NDK%/native/llvm/bin/clang"
-rustflags = [
-    "-C", "link-arg=--target=x86_64-unknown-linux-ohos",
-    "-C", "link-arg=-fuse-ld=lld",
-    "-C", "link-arg=-Wl,--enable-new-dtags",
-    "-C", "link-arg=-Wl,-rpath,/data/local/tmp",
-    "-C", "link-arg=-L%OHOS_NDK%/native/sysroot/usr/lib/x86_64-linux-ohos",
-]
-
-[target.i686-unknown-linux-ohos]
-ar = "%OHOS_NDK%/native/llvm/bin/llvm-ar"
-linker = "%OHOS_NDK%/native/llvm/bin/clang"
-rustflags = [
-    "-C", "link-arg=--target=i686-unknown-linux-ohos",
-    "-C", "link-arg=-fuse-ld=lld",
-    "-C", "link-arg=-Wl,--enable-new-dtags",
-    "-C", "link-arg=-Wl,-rpath,/data/local/tmp",
-    "-C", "link-arg=-L%OHOS_NDK%/native/sysroot/usr/lib/i686-linux-ohos",
-]
-
-[env]
-OHOS_NDK = { value = "C:\\Users\\UserName\\AppData\\Local\\Huawei\\Sdk\\ohos-ndk" }
+# HarmonyOS 交叉编译配置说明
+#
+# 本文件不再硬编码 %OHOS_NDK% 或 Windows 用户占位路径。
+# 与 CI 约定保持一致：通过环境变量 OHOS_NDK_HOME 指向 OpenHarmony SDK 的 native 目录
+# （例如 $HOME/ohos-sdk/.../native），由 build-harmonyos.sh / build-harmonyos.bat
+# 根据实际路径生成临时 Cargo 配置并传给 cargo build --config。
+#
+# 本地用法:
+#   export OHOS_NDK_HOME=/path/to/ohos-sdk/native
+#   ./build-harmonyos.sh arm64-v8a
+#
+# CI 用法见 .github/workflows/build_and_test.yml 的 build-harmony job。

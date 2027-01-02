@@ -305,6 +305,17 @@ class TLDownloader:
         dll.set_proxy.argtypes = [ctypes.c_int, ctypes.c_char_p]
         dll.set_proxy.restype = ctypes.c_int
 
+        # --- host policy (可选新导出，兼容旧动态库) ---
+        if hasattr(dll, "set_host_allowlist"):
+            dll.set_host_allowlist.argtypes = [ctypes.c_int, ctypes.c_char_p]
+            dll.set_host_allowlist.restype = ctypes.c_int
+        if hasattr(dll, "set_block_private_hosts"):
+            dll.set_block_private_hosts.argtypes = [ctypes.c_int, ctypes.c_bool]
+            dll.set_block_private_hosts.restype = ctypes.c_int
+        if hasattr(dll, "set_overwrite_policy"):
+            dll.set_overwrite_policy.argtypes = [ctypes.c_int, ctypes.c_int]
+            dll.set_overwrite_policy.restype = ctypes.c_int
+
         # --- set_retry_config ---
         dll.set_retry_config.argtypes = [ctypes.c_int, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_uint64]
         dll.set_retry_config.restype = ctypes.c_int
@@ -647,6 +658,78 @@ class TLDownloader:
         ret = self._dll.set_proxy(ctypes.c_int(downloader_id), proxy_bytes)
         if ret != 0:
             _logger.warning(f"set_proxy(id={downloader_id}) 返回 {ret}（失败）")
+        return ret == 0
+
+    def set_host_allowlist(self, downloader_id: int, allowlist: list[str] | None) -> bool:
+        """
+        设置出站主机白名单（SSRF 防护）。
+
+        参数:
+            downloader_id: 下载器实例 ID
+            allowlist: 允许访问的主机名/IP 列表，支持 `*.example.com` 子域通配；None 或空列表表示不限制。
+
+        返回:
+            True 表示成功，False 表示失败（ID 不存在或入口非法）
+        """
+        fn = getattr(self._dll, "set_host_allowlist", None)
+        if fn is None:
+            _logger.warning("当前动态库不支持 set_host_allowlist")
+            return False
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p]
+        fn.restype = ctypes.c_int
+        payload = json.dumps(list(allowlist)).encode("utf-8") if allowlist is not None else None
+        ret = fn(ctypes.c_int(downloader_id), payload)
+        if ret != 0:
+            _logger.warning(f"set_host_allowlist(id={downloader_id}) 返回 {ret}（失败）")
+        return ret == 0
+
+    def set_block_private_hosts(self, downloader_id: int, block_private: bool) -> bool:
+        """
+        是否禁止访问环回/私网/链路本地等私有地址（含 DNS 解析结果检查）。
+
+        参数:
+            downloader_id: 下载器实例 ID
+            block_private: True 表示禁止私有地址访问
+
+        返回:
+            True 表示成功，False 表示失败
+        """
+        fn = getattr(self._dll, "set_block_private_hosts", None)
+        if fn is None:
+            _logger.warning("当前动态库不支持 set_block_private_hosts")
+            return False
+        fn.argtypes = [ctypes.c_int, ctypes.c_bool]
+        fn.restype = ctypes.c_int
+        ret = fn(ctypes.c_int(downloader_id), ctypes.c_bool(block_private))
+        if ret != 0:
+            _logger.warning(f"set_block_private_hosts(id={downloader_id}) 返回 {ret}（失败）")
+        return ret == 0
+
+    def set_overwrite_policy(self, downloader_id: int, policy: str = "overwrite") -> bool:
+        """
+        设置目标文件已存在时的覆盖策略。
+
+        参数:
+            downloader_id: 下载器实例 ID
+            policy: "overwrite"（默认，下载完成后原子替换旧文件）或
+                    "fail_if_exists"（目标已存在时拒绝下载，不覆盖用户数据）
+
+        返回:
+            True 表示成功，False 表示失败
+        """
+        fn = getattr(self._dll, "set_overwrite_policy", None)
+        if fn is None:
+            _logger.warning("当前动态库不支持 set_overwrite_policy")
+            return False
+        fn.argtypes = [ctypes.c_int, ctypes.c_int]
+        fn.restype = ctypes.c_int
+        codes = {"overwrite": 0, "fail_if_exists": 1}
+        if policy not in codes:
+            _logger.warning(f"未知 overwrite policy: {policy!r}")
+            return False
+        ret = fn(ctypes.c_int(downloader_id), ctypes.c_int(codes[policy]))
+        if ret != 0:
+            _logger.warning(f"set_overwrite_policy(id={downloader_id}) 返回 {ret}（失败）")
         return ret == 0
 
     def set_retry_config(self, downloader_id: int, max_retries: int = 3, retry_delay_ms: int = 1000, max_retry_delay_ms: int = 30000) -> bool:

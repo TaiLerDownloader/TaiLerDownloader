@@ -31,7 +31,7 @@ C:\Users\{用户名}\AppData\Local\Huawei\Sdk\ohos-ndk
 ~/Huawei/Sdk/ohos-ndk          # Linux
 ```
 
-如需修改路径，请编辑 `.cargo/config-harmonyos.toml` 文件中的 `OHOS_NDK` 环境变量。
+与 CI 保持一致，请设置环境变量 `OHOS_NDK_HOME` 指向 OpenHarmony SDK 的 `native` 目录（例如 `export OHOS_NDK_HOME=/path/to/ohos-sdk/native`），构建脚本会据此生成临时 Cargo 配置。
 
 ### 3. 添加 Rust 编译目标
 
@@ -94,16 +94,11 @@ chmod +x build-harmonyos.sh build-all-harmonyos.sh
 ./build-all-harmonyos.sh
 ```
 
-**输出文件位置**: `HarmonyOS/libs/{架构}/libTTHSD.so`
+**输出文件位置**: `HarmonyOS/libs/{架构}/libTaiLerDownloader.so`
 
 ### 方法二：直接使用 cargo
 
-```bash
-# 编译 arm64-v8a
-cargo build --target aarch64-unknown-linux-ohos --release --config .cargo/config-harmonyos.toml
-
-# 输出文件: target/aarch64-unknown-linux-ohos/release/libTTHSD.so
-```
+构建脚本会根据 `OHOS_NDK_HOME` 生成临时 Cargo 配置；手动编译请参考 `.github/workflows/build_and_test.yml` 中的 `build-harmony` 配置方式，或使用脚本生成的配置。产物为 `target/<target>/release/libTaiLerDownloader.so`。
 
 ## 在 HarmonyOS 项目中使用
 
@@ -116,13 +111,13 @@ YourHarmonyOSProject/
 ├── entry/
 │   ├── libs/
 │   │   ├── arm64-v8a/
-│   │   │   └── libTTHSD.so
+│   │   │   └── libTaiLerDownloader.so
 │   │   ├── armeabi-v7a/
-│   │   │   └── libTTHSD.so
+│   │   │   └── libTaiLerDownloader.so
 │   │   ├── x86/
-│   │   │   └── libTTHSD.so
+│   │   │   └── libTaiLerDownloader.so
 │   │   └── x86_64/
-│   │       └── libTTHSD.so
+│   │       └── libTaiLerDownloader.so
 ```
 
 ### 2. 配置 build-profile.json5
@@ -210,7 +205,7 @@ interface TTHSDLib {
 }
 
 // 加载库
-const tthsdLib: TTHSDLib = nativeModule.loadLibrary('TTHSD');
+const tthsdLib: TTHSDLib = nativeModule.loadLibrary('TaiLerDownloader');
 
 // 示例：启动下载
 function startDownloadExample() {
@@ -353,7 +348,7 @@ int stop_download(int id);  // 下载器 ID
 
 ### Q: 编译时找不到 HarmonyOS NDK？
 
-**A**: 检查 `.cargo/config-harmonyos.toml` 中的 OHOS_NDK 路径是否正确，或设置环境变量 `OHOS_NDK`。
+**A**: 检查环境变量 `OHOS_NDK_HOME` 是否指向 OpenHarmony SDK 的 `native` 目录（与 CI 约定一致）。
 
 ### Q: 编译失败，提示链接器错误？
 

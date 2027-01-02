@@ -10,7 +10,7 @@
    ```
 
 2. **Android NDK**
-   - 已配置路径: `C:\Users\sxxyrry_XR\AppData\Local\Android\Sdk\ndk\26.1.10909125`
+   - 已配置路径: `C:\Users\sxxyrry_XR\AppData\Local\Android\Sdk\ndk\30.0.16248370`
    - 如需修改，请编辑 `.cargo/config.toml`
 
 3. **添加 Android 编译目标**
@@ -39,7 +39,7 @@ build-android.bat x86
 build-android.bat x86_64
 ```
 
-输出文件位于 `jniLibs\{架构}\tthsd_android.so`
+输出文件位于 `jniLibs\{架构}\libTaiLerDownloader.so`
 
 #### 方法二：使用 cargo-ndk（更灵活）
 
@@ -57,7 +57,7 @@ cargo ndk -t arm64-v7a -t arm64-v8a -t x86 -t x86_64 -o ./jniLibs build --releas
 # 编译 arm64-v8a
 cargo build --target aarch64-linux-android --release --features android
 
-# 输出文件: target\aarch64-linux-android\release\tthsd_android.so
+# 输出文件: target\aarch64-linux-android\release\libTaiLerDownloader.so
 ```
 
 ### 在 Android 项目中使用
@@ -73,7 +73,7 @@ cargo build --target aarch64-linux-android --release --features android
 
    class TTHSDLibrary {
        init {
-           System.loadLibrary("TTHSD")
+           System.loadLibrary("TaiLerDownloader")
        }
 
        // 声明原生方法
@@ -122,7 +122,7 @@ cargo build --target aarch64-linux-android --release --features android
 # 编译 Windows 动态库
 cargo build --release
 
-# 输出文件: target\release\tthsd.dll
+# 输出文件: target\release\TaiLerDownloader.dll
 ```
 
 ### 编译其他平台

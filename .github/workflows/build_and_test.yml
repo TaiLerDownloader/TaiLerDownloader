@@ -8,396 +8,250 @@ on:
   pull_request:
     branches: [main, develop]
 
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # 同分支新推送取消旧运行（含 PR），tag 发布运行不互相取消
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # 固定外部工具链/NDK 版本（与本地脚本约定保持一致）
+  ANDROID_NDK_VERSION: "30.0.16248370"
+  OHOS_SDK_VERSION: "v5.0.3"
+  # openharmony-rs/ohos-sdk v5.0.3 的 ohos-sdk-windows_linux-public.tar.gz 校验和
+  OHOS_SDK_SHA256: "17cabf4aa94b02d9ee7366f49988eee549edbf6666a0743974aa5e1562f4cf88"
 
 jobs:
   # ═══════════════════════════════════════════════════════════════
-  #  桌面平台构建 (Windows / Linux / macOS × AMD64 / ARM64)
+  #  解析真实依赖图：生成临时 Cargo.lock（不提交），供审计与各平台构建共用
+  #  （仓库按上游约定不提交 Cargo.lock，构建/测试不加 --locked）
   # ═══════════════════════════════════════════════════════════════
-  build-desktop:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # ── Windows ──
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            artifact_name: TaiLerDownloader.dll
-            lib_name: TaiLerDownloader.dll
-          - os: windows-latest
-            target: aarch64-pc-windows-msvc
-            artifact_name: TaiLerDownloader_arm64.dll
-            lib_name: TaiLerDownloader.dll
+  resolve-deps:
+    runs-on: ubuntu-latest
+    name: 解析依赖图 (临时 Cargo.lock)
+    timeout-minutes: 15
+    steps:
+      - name: 📥 检出代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-          # ── Linux ──
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            artifact_name: TaiLerDownloader.so
-            lib_name: libTaiLerDownloader.so
-          - os: ubuntu-latest
-            target: aarch64-unknown-linux-gnu
-            artifact_name: TaiLerDownloader_arm64.so
-            lib_name: libTaiLerDownloader.so
-            cross: true
+      - name: 🦀 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-    runs-on: ${{ matrix.os }}
-    name: ${{ matrix.artifact_name }} (${{ matrix.target }})
+      - name: 🧾 生成临时 Cargo.lock（不提交）
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo generate-lockfile
+          cargo metadata --format-version 1 --all-features > /dev/null
+          test -f Cargo.lock
+
+      - name: 📤 上传临时 Cargo.lock
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cargo-lockfile
+          path: Cargo.lock
+          retention-days: 1
+          if-no-files-found: error
+
+  # ═══════════════════════════════════════════════════════════════
+  #  供应链安全审计：基于 resolve-deps 生成的真实 lockfile 运行 cargo audit / cargo deny
+  # ═══════════════════════════════════════════════════════════════
+  security-audit:
+    needs: resolve-deps
+    if: ${{ needs.resolve-deps.result == 'success' }}
+    runs-on: ubuntu-latest
+    name: 供应链安全审计 (cargo audit / cargo deny)
+    timeout-minutes: 20
+    steps:
+      - name: 📥 检出代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: 📥 下载临时 Cargo.lock
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cargo-lockfile
+          path: .
+
+      - name: 🦀 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: 🔧 安装 cargo-audit
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        with:
+          tool: cargo-audit
+
+      - name: 🔧 安装 cargo-deny
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        with:
+          tool: cargo-deny
+
+      - name: 🔍 校验 vendor 补丁仍生效
+        shell: bash
+        run: python3 scripts/check_vendor_patches.py
+
+      - name: 🔍 依赖漏洞与策略审计（基于真实 lockfile）
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f Cargo.lock
+          echo "== cargo audit =="
+          cargo audit --file Cargo.lock --deny warnings
+          echo "== cargo deny check =="
+          cargo deny --config deny.toml check advisories bans sources
+
+  # ═══════════════════════════════════════════════════════════════
+  #  Linux x86_64：原生构建 + 原生测试 + Android x86_64/HarmonyOS x86_64/arm64
+  #  （按系统+架构一个 job，构建与测试同机完成）
+  # ═══════════════════════════════════════════════════════════════
+  linux-x64:
+    needs: resolve-deps
+    if: ${{ needs.resolve-deps.result == 'success' }}
+    runs-on: ubuntu-24.04
+    name: Linux x64 构建与测试 + Android/HarmonyOS x86_64/arm64 (ubuntu-24.04)
+    timeout-minutes: 150
 
     steps:
       - name: 📥 检出代码
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: 🦀 安装 Rust 工具链
-        uses: dtolnay/rust-toolchain@stable
+      - name: 📥 下载临时 Cargo.lock
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          targets: ${{ matrix.target }}
+          name: cargo-lockfile
+          path: .
 
-      - name: 🔧 安装 CMake 和 Clang (Ubuntu)
-        if: runner.os == 'Linux'
+      - name: 🦀 安装 Rust 工具链 (stable + Android 目标)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: |
+            x86_64-linux-android
+
+      - name: 🔧 安装系统依赖 (CMake/Clang/LLVM/jq/unzip/交叉 strip)
         run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y cmake clang llvm
+          sudo apt-get install -y binutils binutils-x86-64-linux-gnu cmake clang llvm jq unzip
 
-      - name: 🔧 安装 CMake 和 Clang (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          brew install cmake llvm || true
-          echo "$(brew --prefix llvm)/bin" >> $GITHUB_PATH
-
-      - name: 🔧 安装 CMake 和 LLVM (Windows)
-        if: runner.os == 'Windows'
-        run: |
-          choco install cmake llvm -y
-          echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
-
-      - name: 📦 缓存 Cargo
-        uses: actions/cache@v6
+      - name: 📦 缓存 Cargo (Linux x64)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-linux-x64-cargo-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', '.cargo/**') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-${{ matrix.target }}-
+            ${{ runner.os }}-${{ runner.arch }}-linux-x64-cargo-
 
-      - name: 🔧 安装 cross (ARM64 Linux 交叉编译)
-        if: matrix.cross
-        run: cargo install cross --git https://github.com/cross-rs/cross
-
-      - name: 🏗️ 编译 (原生)
-        if: "!matrix.cross"
-        run: cargo build --release --target ${{ matrix.target }}
-
-      - name: 🏗️ 编译 (交叉编译)
-        if: matrix.cross
-        run: cross build --release --target ${{ matrix.target }}
-
-      - name: 📋 重命名产物
-        shell: bash
+      - name: 🏗️ 原生编译 Linux x86_64
         run: |
-          SRC="target/${{ matrix.target }}/release/${{ matrix.lib_name }}"
-          DST="${{ matrix.artifact_name }}"
-          cp "$SRC" "$DST"
-          echo "产物: $DST ($(du -h "$DST" | cut -f1))"
+          set -euo pipefail
+          echo "Host: $(uname -m)"
+          cargo build --release
 
-      # 安装 UPX 并压缩 Windows x64
-      - name: 🔧 安装 UPX (Windows x64)
-        if: runner.os == 'Windows' && matrix.target == 'x86_64-pc-windows-msvc'
-        run: choco install upx
+      - name: 📋 重命名 Linux x86_64 产物
+        run: |
+          set -euo pipefail
+          cp target/release/libTaiLerDownloader.so TaiLerDownloader.so
+          echo "产物: TaiLerDownloader.so ($(du -h TaiLerDownloader.so | cut -f1))"
 
-      - name: 📦 使用 UPX 压缩 Windows x64 产物
-        if: runner.os == 'Windows' && matrix.target == 'x86_64-pc-windows-msvc'
-        run: upx --best --lzma ${{ matrix.artifact_name }}
+      - name: 🔍 校验 Linux x86_64 产物架构与导出符号
+        run: |
+          set -euo pipefail
+          bash scripts/validate_artifact.sh --kind elf --arch x86_64 --file TaiLerDownloader.so
 
-      # 安装 LLVM 并使用 llvm-strip 处理 Windows ARM64
-      - name: 🔧 安装 LLVM (Windows ARM64)
-        if: runner.os == 'Windows' && matrix.target == 'aarch64-pc-windows-msvc'
-        run: choco install llvm
+      - name: 🐍 安装 Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
 
-      - name: 🔪 使用 llvm-strip 减小 Windows ARM64 体积
-        if: runner.os == 'Windows' && matrix.target == 'aarch64-pc-windows-msvc'
-        run: llvm-strip ${{ matrix.artifact_name }}
+      - name: 🧪 运行基础加载测试 (Linux x86_64)
+        run: |
+          set -euo pipefail
+          echo "验证动态库可被加载..."
+          python3 -c "
+          import ctypes, sys
+          lib_name = 'TaiLerDownloader.so'
+          try:
+              ctypes.CDLL('./' + lib_name)
+              print(f'[SUCCESS] Load {lib_name}')
+              sys.exit(0)
+          except Exception as e:
+              print(f'[FAILED] error: {e}')
+              sys.exit(1)
+          "
 
-      # # Linux 平台（所有架构）使用 UPX
-      # - name: 🔧 安装 UPX (Linux)
-      #   if: runner.os == 'Linux'
-      #   run: sudo apt-get update && sudo apt-get install -y upx
+      - name: 🦀 运行 Rust 单元测试 (Linux x86_64 原生)
+        run: |
+          set -euo pipefail
+          cargo test --workspace
 
-      # - name: 📦 使用 UPX 压缩 Linux 产物
-      #   if: runner.os == 'Linux'
-      #   run: upx --best --lzma ${{ matrix.artifact_name }}
+      - name: 🧪 运行 Python 测试 (Linux x86_64 原生)
+        run: |
+          set -euo pipefail
+          pip install pytest==9.2.0
+          python -m pytest test/ -v --tb=short
 
-      - name: 📦 使用 UPX 5.1.1 压缩 Linux 产物
-        if: runner.os == 'Linux'
-        uses: crazy-max/ghaction-upx@v4
+      - name: 📦 使用 UPX 5.1.1 压缩 Linux x86_64 产物
+        uses: crazy-max/ghaction-upx@835d1b5f38e9e1d41855ba83b41b81f380a53642 # v4.1.0
         with:
           version: v5.1.1
-          files: ${{ matrix.artifact_name }}
+          files: TaiLerDownloader.so
           args: --best --lzma
 
-      # macOS 使用 strip -S 仅剥离调试符号
-      - name: 🔪 使用 strip -S 减小 macOS 体积（仅剥离调试符号）
-        if: runner.os == 'macOS'
-        run: strip -S ${{ matrix.artifact_name }}
-
-      - name: 📤 上传产物
-        uses: actions/upload-artifact@v7
+      - name: 📤 上传 Linux x86_64 产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ matrix.artifact_name }}
-          path: ${{ matrix.artifact_name }}
+          name: TaiLerDownloader.so
+          path: TaiLerDownloader.so
           retention-days: 30
-
-  # ═══════════════════════════════════════════════════════════════
-  #  桌面平台 macOS 构建（与 Linux/Windows 解耦，避免容量取消连带跳过测试）
-  # ═══════════════════════════════════════════════════════════════
-  build-macos:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            artifact_name: TaiLerDownloader.dylib
-            lib_name: libTaiLerDownloader.dylib
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            artifact_name: TaiLerDownloader_arm64.dylib
-            lib_name: libTaiLerDownloader.dylib
-
-    runs-on: ${{ matrix.os }}
-    name: ${{ matrix.artifact_name }} (${{ matrix.target }})
-
-    steps:
-      - name: 📥 检出代码
-        uses: actions/checkout@v7
-
-      - name: 🦀 安装 Rust 工具链
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: 🔧 安装 CMake 和 Clang (macOS)
-        run: |
-          brew install cmake llvm || true
-          echo "$(brew --prefix llvm)/bin" >> $GITHUB_PATH
-
-      - name: 📦 缓存 Cargo
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-${{ matrix.target }}-
-
-      - name: 🏗️ 编译 (原生)
-        run: cargo build --release --target ${{ matrix.target }}
-
-      - name: 📋 重命名产物
-        shell: bash
-        run: |
-          SRC="target/${{ matrix.target }}/release/${{ matrix.lib_name }}"
-          DST="${{ matrix.artifact_name }}"
-          cp "$SRC" "$DST"
-          echo "产物: $DST ($(du -h "$DST" | cut -f1))"
-
-      - name: 🔪 使用 strip -S 减小 macOS 体积（仅剥离调试符号）
-        run: strip -S ${{ matrix.artifact_name }}
-
-      - name: 📤 上传产物
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ matrix.artifact_name }}
-          path: ${{ matrix.artifact_name }}
-          retention-days: 30
-
-  # ═══════════════════════════════════════════════════════════════
-  #  iOS 构建 (ARM64 Simulator / ARM64 Device)
-  # ═══════════════════════════════════════════════════════════════
-  build-ios:
-    runs-on: macos-latest
-    name: TaiLerDownloader_ios.dylib (iOS)
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-ios
-            suffix: arm64_device
-          - target: aarch64-apple-ios-sim
-            suffix: arm64_simulator
-
-    steps:
-      - name: 📥 检出代码
-        uses: actions/checkout@v7
-
-      - name: 🦀 安装 Rust 工具链
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: 🔧 安装 iOS 目标
-        run: |
-          rustup target add ${{ matrix.target }} || true
-
-      - name: 📦 缓存 Cargo
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ios-cargo-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
-
-      - name: 🏗️ 编译 iOS 库
-        run: |
-          # iOS 需要 apple-sdk，macOS runner 自带
-          # 使用 NO_LTO 减少编译时间，iOS 不需要极致优化
-          # 设置 iOS 13.0 最低版本以修复 zstd 链接问题
-          export RUSTFLAGS="-C link-arg=-Wl,-dead_strip"
-          export IPHONEOS_DEPLOYMENT_TARGET=13.0
-          cargo build --release --target ${{ matrix.target }}
-
-      - name: 📋 重命名产物
-        run: |
-          SRC="target/${{ matrix.target }}/release/libTaiLerDownloader.dylib"
-          DST="TaiLerDownloader_ios_${{ matrix.suffix }}.dylib"
-          cp "$SRC" "$DST"
-          echo "产物: $DST ($(du -h "$DST" | cut -f1))"
-
-      - name: 🔪 使用 strip 减小 iOS 库体积
-        run: |
-          strip -S TaiLerDownloader_ios_${{ matrix.suffix }}.dylib
-
-      - name: 📤 上传产物
-        uses: actions/upload-artifact@v7
-        with:
-          name: TaiLerDownloader_ios_${{ matrix.suffix }}.dylib
-          path: TaiLerDownloader_ios_${{ matrix.suffix }}.dylib
-          retention-days: 30
-
-  # ═══════════════════════════════════════════════════════════════
-  #  Android 构建 (arm64-v8a / armeabi-v7a / x86_64)
-  # ═══════════════════════════════════════════════════════════════
-  build-android:
-    runs-on: ubuntu-latest
-    name: TaiLerDownloader_android.so (Android)
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - abi: arm64-v8a
-            target: aarch64-linux-android
-            suffix: arm64
-          - abi: armeabi-v7a
-            target: armv7-linux-androideabi
-            suffix: armv7
-          - abi: x86_64
-            target: x86_64-linux-android
-            suffix: x86_64
-
-    steps:
-      - name: 📥 检出代码
-        uses: actions/checkout@v7
-
-      - name: 🦀 安装 Rust 工具链
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: 🔧 安装 CMake 和 Clang (boring-sys2 依赖)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake clang llvm
-
-      - name: 📦 缓存 Cargo
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: android-cargo-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          if-no-files-found: error
 
       - name: 📱 安装 cargo-ndk
-        run: cargo install cargo-ndk
+        run: |
+          set -euo pipefail
+          cargo install cargo-ndk --version 4.1.2
 
-      - name: 🏗️ 编译 Android 库
+      # ── Android x86_64 ──
+      - name: 📱 构建并校验 Android x86_64
         env:
-          BINDGEN_EXTRA_CLANG_ARGS_aarch64-linux-android: "--target=aarch64-linux-android21"
-          BINDGEN_EXTRA_CLANG_ARGS_armv7-linux-androideabi: "--target=armv7a-linux-androideabi21"
           BINDGEN_EXTRA_CLANG_ARGS_x86_64-linux-android: "--target=x86_64-linux-android21"
         run: |
-          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          set -euo pipefail
+          export ANDROID_NDK_HOME="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/ndk/${ANDROID_NDK_VERSION}"
+          if [ ! -d "$ANDROID_NDK_HOME" ]; then
+            echo "::error::未找到固定版本 Android NDK ${ANDROID_NDK_VERSION}: $ANDROID_NDK_HOME"
+            ls -la "${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/ndk" || :
+            exit 1
+          fi
           export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
-          cargo ndk \
-            --target ${{ matrix.abi }} \
-            --platform 21 \
-            build --release --features android
+          cargo ndk --target x86_64 --platform 21 build --release --features android
+          cp target/x86_64-linux-android/release/libTaiLerDownloader.so TaiLerDownloader_android_x86_64.so
+          x86_64-linux-gnu-strip TaiLerDownloader_android_x86_64.so
+          bash scripts/validate_artifact.sh --kind elf --arch x86_64 --require-jni --file TaiLerDownloader_android_x86_64.so
 
-      - name: 📋 重命名产物
-        run: |
-          SRC="target/${{ matrix.target }}/release/libTaiLerDownloader.so"
-          DST="TaiLerDownloader_android_${{ matrix.suffix }}.so"
-          cp "$SRC" "$DST"
-          echo "产物: $DST ($(du -h "$DST" | cut -f1))"
-
-      - name: 🔪 使用 strip 减小 Android 库体积
-        run: |
-          ARTIFACT="TaiLerDownloader_android_${{ matrix.suffix }}.so"
-          # 安装 binutils (包含 strip)
-          sudo apt-get update && sudo apt-get install -y binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi binutils-x86-64-linux-gnu
-          # 根据架构选择对应的 strip
-          case "${{ matrix.suffix }}" in
-            arm64) aarch64-linux-gnu-strip "$ARTIFACT" ;;
-            armv7) arm-linux-gnueabi-strip "$ARTIFACT" ;;
-            x86_64) x86_64-linux-gnu-strip "$ARTIFACT" ;;
-          esac
-
-      - name: 📤 上传产物
-        uses: actions/upload-artifact@v7
+      - name: 📤 上传 Android x86_64 产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: TaiLerDownloader_android_${{ matrix.suffix }}.so
-          path: TaiLerDownloader_android_${{ matrix.suffix }}.so
+          name: TaiLerDownloader_android_x86_64.so
+          path: TaiLerDownloader_android_x86_64.so
           retention-days: 30
+          if-no-files-found: error
 
-  # ═══════════════════════════════════════════════════════════════
-  #  鸿蒙 HarmonyOS 构建 (ARM64 / x86_64)
-  # ═══════════════════════════════════════════════════════════════
-  build-harmony:
-    runs-on: ubuntu-latest
-    name: TaiLerDownloader_harmony.so (HarmonyOS)
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-unknown-linux-ohos
-            ohos_arch: arm64-v8a
-            suffix: arm64
-          - target: x86_64-unknown-linux-ohos
-            ohos_arch: x86_64
-            suffix: x86_64
-
-    steps:
-      - name: 📥 检出代码
-        uses: actions/checkout@v7
-
-
-      - name: 🔧 安装系统依赖 (CMake + Clang/LLVM，boring-sys2 依赖)
-        run: |
-          sudo apt-get update && sudo apt-get install -y make ninja-build jq cmake clang llvm
-          # boring-sys2 的 CMake 使用 --target=aarch64-linux-ohos，GCC 不支持，必须用 clang
-          sudo update-alternatives --install /usr/bin/cc cc /usr/bin/clang 100
-          sudo update-alternatives --install /usr/bin/c++ c++ /usr/bin/clang++ 100
-
-      - name: 📥 手动下载 OpenHarmony SDK
+      # ── HarmonyOS ──
+      - name: 📥 手动下载并解压 OpenHarmony SDK
         id: setup-ohos
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          SDK_VERSION="v5.0.3"
+          set -euo pipefail
+          SDK_VERSION="${OHOS_SDK_VERSION}"
           SDK_DIR="$HOME/ohos-sdk"
           mkdir -p "$SDK_DIR" && cd "$SDK_DIR"
 
@@ -415,7 +269,7 @@ jobs:
             sleep 10
           done
           if [ "$download_ok" != "1" ]; then
-            echo "❌ OHOS SDK 下载失败"
+            echo "::error::OHOS SDK 下载失败"
             exit 1
           fi
 
@@ -425,27 +279,26 @@ jobs:
             rm -f ohos-sdk-windows_linux-public.tar.gz.a?
           fi
 
+          # 固定校验和，防止 release 资产被替换
+          echo "${OHOS_SDK_SHA256}  ohos-sdk-windows_linux-public.tar.gz" | sha256sum -c -
+
           echo "📦 解压 SDK ..."
           tar -xf ohos-sdk-windows_linux-public.tar.gz
           rm -f ohos-sdk-windows_linux-public.tar.gz*
 
-          # 自动探测 Linux SDK 目录 + 解压 native zip 包
           echo "🔍 探测 SDK 目录结构 ..."
           find "$SDK_DIR" -maxdepth 4 -type d | head -20
 
-          # 找到 linux 目录（可能嵌套在 ohos-sdk/ 下）
           LINUX_DIR=$(find "$SDK_DIR" -maxdepth 3 -type d -name "linux" | head -1)
           if [ -z "$LINUX_DIR" ]; then
-            echo "❌ 找不到 linux 目录"
+            echo "::error::找不到 linux 目录"
             find "$SDK_DIR" -maxdepth 4 -type d | head -30
             exit 1
           fi
           echo "✅ LINUX_DIR=$LINUX_DIR"
 
-          # 删除无用的 windows/ohos 目录节省空间
-          rm -rf "$(dirname "$LINUX_DIR")/windows" "$(dirname "$LINUX_DIR")/ohos" 2>/dev/null || true
+          rm -rf "$(dirname "$LINUX_DIR")/windows" "$(dirname "$LINUX_DIR")/ohos" 2>/dev/null || :
 
-          # 解压 linux 目录下的所有 zip 包（native-linux-*.zip 等）
           if ls "$LINUX_DIR"/*.zip 1>/dev/null 2>&1; then
             echo "📦 解压 native zip 包 ..."
             for z in "$LINUX_DIR"/*.zip; do
@@ -455,8 +308,7 @@ jobs:
             done
           fi
 
-          # 再次探测 native 目录
-          ls -la "$LINUX_DIR/" || true
+          ls -la "$LINUX_DIR/" || :
 
           if [ -d "$LINUX_DIR/native" ]; then
             OHOS_NDK="$LINUX_DIR/native"
@@ -465,7 +317,7 @@ jobs:
           fi
 
           if [ -z "$OHOS_NDK" ] || [ ! -d "$OHOS_NDK" ]; then
-            echo "❌ 找不到 native 目录"
+            echo "::error::找不到 native 目录"
             find "$LINUX_DIR" -maxdepth 3 -type d | head -30
             exit 1
           fi
@@ -475,62 +327,51 @@ jobs:
           ls -la "$OHOS_NDK/llvm/bin/" 2>/dev/null | head -5 || echo "⚠️ llvm/bin 目录不存在"
 
           echo "ohos-ndk-home=$OHOS_NDK" >> $GITHUB_OUTPUT
-        env:
-          GH_TOKEN: ${{ github.token }}
 
-      - name: 🦀 安装 Rust nightly (OHOS 支持)
-        uses: dtolnay/rust-toolchain@nightly
+      - name: 🦀 安装 Rust nightly (OHOS 支持，固定日期)
+        uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
         with:
-          targets: ${{ matrix.target }}
+          toolchain: nightly-2026-12-30
+          targets: |
+            aarch64-unknown-linux-ohos
+            x86_64-unknown-linux-ohos
 
-      - name: 📦 缓存 Cargo
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: harmony-cargo-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
-
-      - name: 🏗️ 编译鸿蒙库
+      - name: 🔧 配置 OHOS 交叉工具链 (clang wrapper + cargo config)
         env:
           OHOS_NDK_HOME: ${{ steps.setup-ohos.outputs.ohos-ndk-home }}
         run: |
+          set -euo pipefail
           echo "OHOS_NDK_HOME=$OHOS_NDK_HOME"
           ls -la "$OHOS_NDK_HOME/build/cmake/" 2>/dev/null || echo "Listing NDK..."
 
-          # 创建 clang wrapper 脚本
           NDK_LLVM="$OHOS_NDK_HOME/llvm"
           SYSROOT="$OHOS_NDK_HOME/sysroot"
 
           # ===== 修复: OHOS 用 libc++ (LLVM) 而非 libstdc++ (GNU) =====
           # boring-sys2 等 crate 链接时传 -lstdc++，OHOS sysroot 里没有
-          # 创建 libstdc++ → libc++ 符号链接让链接器找到
           for ARCH_DIR in aarch64-linux-ohos x86_64-linux-ohos; do
             LIB_DIR="$SYSROOT/usr/lib/$ARCH_DIR"
             if [ -d "$LIB_DIR" ]; then
               echo "🔗 修复 $ARCH_DIR: libstdc++ → libc++"
-              # 动态库符号链接
               if [ -f "$LIB_DIR/libc++.so" ] && [ ! -f "$LIB_DIR/libstdc++.so" ]; then
                 ln -sf libc++.so "$LIB_DIR/libstdc++.so"
               fi
-              # 静态库符号链接
               if [ -f "$LIB_DIR/libc++_static.a" ] && [ ! -f "$LIB_DIR/libstdc++.a" ]; then
                 ln -sf libc++_static.a "$LIB_DIR/libstdc++.a"
               elif [ -f "$LIB_DIR/libc++.a" ] && [ ! -f "$LIB_DIR/libstdc++.a" ]; then
                 ln -sf libc++.a "$LIB_DIR/libstdc++.a"
               fi
-              ls -la "$LIB_DIR"/libstdc++* "$LIB_DIR"/libc++* 2>/dev/null || true
+              ls -la "$LIB_DIR"/libstdc++* "$LIB_DIR"/libc++* 2>/dev/null || :
             else
               echo "⚠️  $LIB_DIR 不存在，尝试搜索..."
               find "$SYSROOT" -name "libc++*" -type f 2>/dev/null | head -5
             fi
           done
 
-          mkdir -p $HOME/.ohos-wrappers
+          mkdir -p "$HOME/.ohos-wrappers"
 
           # aarch64 clang wrapper (含 -lstdc++ → -lc++ 替换)
-          cat > $HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang.sh << 'WRAPPER'
+          cat > "$HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang.sh" << 'WRAPPER'
           #!/bin/bash
           ARGS=()
           for arg in "$@"; do
@@ -539,11 +380,11 @@ jobs:
           done
           exec "PLACEHOLDER_LLVM/bin/clang" --target=aarch64-linux-ohos --sysroot="PLACEHOLDER_SYSROOT" "${ARGS[@]}"
           WRAPPER
-          sed -i "s|PLACEHOLDER_LLVM|$NDK_LLVM|g; s|PLACEHOLDER_SYSROOT|$SYSROOT|g" $HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang.sh
-          chmod +x $HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang.sh
+          sed -i "s|PLACEHOLDER_LLVM|$NDK_LLVM|g; s|PLACEHOLDER_SYSROOT|$SYSROOT|g" "$HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang.sh"
+          chmod +x "$HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang.sh"
 
           # x86_64 clang wrapper
-          cat > $HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang.sh << 'WRAPPER'
+          cat > "$HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang.sh" << 'WRAPPER'
           #!/bin/bash
           ARGS=()
           for arg in "$@"; do
@@ -552,11 +393,11 @@ jobs:
           done
           exec "PLACEHOLDER_LLVM/bin/clang" --target=x86_64-linux-ohos --sysroot="PLACEHOLDER_SYSROOT" "${ARGS[@]}"
           WRAPPER
-          sed -i "s|PLACEHOLDER_LLVM|$NDK_LLVM|g; s|PLACEHOLDER_SYSROOT|$SYSROOT|g" $HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang.sh
-          chmod +x $HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang.sh
+          sed -i "s|PLACEHOLDER_LLVM|$NDK_LLVM|g; s|PLACEHOLDER_SYSROOT|$SYSROOT|g" "$HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang.sh"
+          chmod +x "$HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang.sh"
 
           # aarch64 C++ wrapper
-          cat > $HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang++.sh << 'WRAPPER'
+          cat > "$HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang++.sh" << 'WRAPPER'
           #!/bin/bash
           ARGS=()
           for arg in "$@"; do
@@ -565,11 +406,11 @@ jobs:
           done
           exec "PLACEHOLDER_LLVM/bin/clang++" --target=aarch64-linux-ohos --sysroot="PLACEHOLDER_SYSROOT" "${ARGS[@]}"
           WRAPPER
-          sed -i "s|PLACEHOLDER_LLVM|$NDK_LLVM|g; s|PLACEHOLDER_SYSROOT|$SYSROOT|g" $HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang++.sh
-          chmod +x $HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang++.sh
+          sed -i "s|PLACEHOLDER_LLVM|$NDK_LLVM|g; s|PLACEHOLDER_SYSROOT|$SYSROOT|g" "$HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang++.sh"
+          chmod +x "$HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang++.sh"
 
           # x86_64 C++ wrapper
-          cat > $HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang++.sh << 'WRAPPER'
+          cat > "$HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang++.sh" << 'WRAPPER'
           #!/bin/bash
           ARGS=()
           for arg in "$@"; do
@@ -578,10 +419,10 @@ jobs:
           done
           exec "PLACEHOLDER_LLVM/bin/clang++" --target=x86_64-linux-ohos --sysroot="PLACEHOLDER_SYSROOT" "${ARGS[@]}"
           WRAPPER
-          sed -i "s|PLACEHOLDER_LLVM|$NDK_LLVM|g; s|PLACEHOLDER_SYSROOT|$SYSROOT|g" $HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang++.sh
-          chmod +x $HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang++.sh
+          sed -i "s|PLACEHOLDER_LLVM|$NDK_LLVM|g; s|PLACEHOLDER_SYSROOT|$SYSROOT|g" "$HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang++.sh"
+          chmod +x "$HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang++.sh"
 
-          # 配置 Cargo linker + ar（必须在同一个 section 内，不能 duplicate key）
+          # 配置 Cargo linker + ar
           mkdir -p .cargo
           cat > .cargo/config.toml << CARGO_CFG
           [target.aarch64-unknown-linux-ohos]
@@ -593,122 +434,153 @@ jobs:
           linker = "$HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang.sh"
           CARGO_CFG
 
-          # 设置 CC/CXX 环境变量（目标特定 + 全局）
-          # boring-sys2 的 cmake 不走 cc crate 约定，直接用系统 cc/c++
-          # 必须设全局 CC/CXX 指向 NDK clang（它自带 --target 支持）
-          export CC="$NDK_LLVM/bin/clang"
-          export CXX="$NDK_LLVM/bin/clang++"
-          export CC_aarch64_unknown_linux_ohos="$HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang.sh"
-          export CXX_aarch64_unknown_linux_ohos="$HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang++.sh"
-          export CC_x86_64_unknown_linux_ohos="$HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang.sh"
-          export CXX_x86_64_unknown_linux_ohos="$HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang++.sh"
-          export AR_aarch64_unknown_linux_ohos="$NDK_LLVM/bin/llvm-ar"
-          export AR_x86_64_unknown_linux_ohos="$NDK_LLVM/bin/llvm-ar"
-          export RANLIB_aarch64_unknown_linux_ohos="$NDK_LLVM/bin/llvm-ranlib"
-          export RANLIB_x86_64_unknown_linux_ohos="$NDK_LLVM/bin/llvm-ranlib"
+          # 设置 CC/CXX/AR/RANLIB/CMAKE_TOOLCHAIN 给后续构建步骤
+          {
+            echo "CC=$NDK_LLVM/bin/clang"
+            echo "CXX=$NDK_LLVM/bin/clang++"
+            echo "CC_aarch64_unknown_linux_ohos=$HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang.sh"
+            echo "CXX_aarch64_unknown_linux_ohos=$HOME/.ohos-wrappers/aarch64-unknown-linux-ohos-clang++.sh"
+            echo "CC_x86_64_unknown_linux_ohos=$HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang.sh"
+            echo "CXX_x86_64_unknown_linux_ohos=$HOME/.ohos-wrappers/x86_64-unknown-linux-ohos-clang++.sh"
+            echo "AR_aarch64_unknown_linux_ohos=$NDK_LLVM/bin/llvm-ar"
+            echo "AR_x86_64_unknown_linux_ohos=$NDK_LLVM/bin/llvm-ar"
+            echo "RANLIB_aarch64_unknown_linux_ohos=$NDK_LLVM/bin/llvm-ranlib"
+            echo "RANLIB_x86_64_unknown_linux_ohos=$NDK_LLVM/bin/llvm-ranlib"
+            echo "CMAKE_TOOLCHAIN_FILE_aarch64_unknown_linux_ohos=$OHOS_NDK_HOME/build/cmake/ohos.toolchain.cmake"
+            echo "CMAKE_TOOLCHAIN_FILE_x86_64_unknown_linux_ohos=$OHOS_NDK_HOME/build/cmake/ohos.toolchain.cmake"
+            echo "CXXSTDLIB=c++"
+            echo "OHOS_NDK_HOME=$OHOS_NDK_HOME"
+          } >> "$GITHUB_ENV"
+          echo "$NDK_LLVM/bin" >> "$GITHUB_PATH"
 
-          # 设置 CMAKE_TOOLCHAIN_FILE 给 aws-lc-sys
-          export CMAKE_TOOLCHAIN_FILE_aarch64_unknown_linux_ohos="$OHOS_NDK_HOME/build/cmake/ohos.toolchain.cmake"
-          export CMAKE_TOOLCHAIN_FILE_x86_64_unknown_linux_ohos="$OHOS_NDK_HOME/build/cmake/ohos.toolchain.cmake"
-
-          # 添加 llvm/bin 到 PATH
-          export PATH="$NDK_LLVM/bin:$PATH"
-
-          # 告知 cc crate 使用 libc++ 而非 libstdc++
-          export CXXSTDLIB="c++"
-
-          cargo +nightly build --release --target ${{ matrix.target }}
-
-      - name: 📋 重命名产物
+      # ── HarmonyOS x86_64 ──
+      - name: 🏗️ 编译并校验 HarmonyOS x86_64
         run: |
-          SRC="target/${{ matrix.target }}/release/libTaiLerDownloader.so"
-          DST="TaiLerDownloader_harmony_${{ matrix.suffix }}.so"
-          if [ -f "$SRC" ]; then
-            cp "$SRC" "$DST"
-            echo "产物: $DST ($(du -h "$DST" | cut -f1))"
-          else
-            echo "⚠️  鸿蒙产物未生成"
-            exit 1
-          fi
+          set -euo pipefail
+          cargo +nightly-2026-12-30 build --release --target x86_64-unknown-linux-ohos
+          cp target/x86_64-unknown-linux-ohos/release/libTaiLerDownloader.so TaiLerDownloader_harmony_x86_64.so
+          bash scripts/validate_artifact.sh --kind elf --arch x86_64 --file TaiLerDownloader_harmony_x86_64.so
 
-      # - name: 🔧 安装 UPX (HarmonyOS 构建环境)
-      #   run: sudo apt-get update && sudo apt-get install -y upx
-
-      # - name: 📦 使用 UPX 压缩产物
-      #   run: |
-      #     ARTIFACT="TaiLerDownloader_harmony_${{ matrix.suffix }}.so"
-      #     upx --best --lzma "$ARTIFACT"
-
-      - name: 📦 使用 UPX 5.1.1 压缩产物
-        uses: crazy-max/ghaction-upx@v4
+      - name: 📦 使用 UPX 5.1.1 压缩 HarmonyOS x86_64 产物
+        uses: crazy-max/ghaction-upx@835d1b5f38e9e1d41855ba83b41b81f380a53642 # v4.1.0
         with:
           version: v5.1.1
-          files: TaiLerDownloader_harmony_${{ matrix.suffix }}.so
+          files: TaiLerDownloader_harmony_x86_64.so
           args: --best --lzma
 
-      - name: 📤 上传产物
-        uses: actions/upload-artifact@v7
+      - name: 📤 上传 HarmonyOS x86_64 产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: TaiLerDownloader_harmony_${{ matrix.suffix }}.so
-          path: TaiLerDownloader_harmony_${{ matrix.suffix }}.so
+          name: TaiLerDownloader_harmony_x86_64.so
+          path: TaiLerDownloader_harmony_x86_64.so
           retention-days: 30
+          if-no-files-found: error
+
+      # ── HarmonyOS arm64 ──
+      - name: 🏗️ 编译并校验 HarmonyOS arm64
+        run: |
+          set -euo pipefail
+          cargo +nightly-2026-12-30 build --release --target aarch64-unknown-linux-ohos
+          cp target/aarch64-unknown-linux-ohos/release/libTaiLerDownloader.so TaiLerDownloader_harmony_arm64.so
+          bash scripts/validate_artifact.sh --kind elf --arch arm64 --file TaiLerDownloader_harmony_arm64.so
+
+      - name: 📦 使用 UPX 5.1.1 压缩 HarmonyOS arm64 产物
+        uses: crazy-max/ghaction-upx@835d1b5f38e9e1d41855ba83b41b81f380a53642 # v4.1.0
+        with:
+          version: v5.1.1
+          files: TaiLerDownloader_harmony_arm64.so
+          args: --best --lzma
+
+      - name: 📤 上传 HarmonyOS arm64 产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TaiLerDownloader_harmony_arm64.so
+          path: TaiLerDownloader_harmony_arm64.so
+          retention-days: 30
+          if-no-files-found: error
 
   # ═══════════════════════════════════════════════════════════════
-  #  测试 (Linux + Windows 原生，仅依赖 build-desktop，不被 macOS 构建牵连)
+  #  Linux arm64：原生构建 + 原生测试 + Android arm64/armv7（HarmonyOS arm64 工具链仅 x86_64，放回 linux-x64）
+  #  （按系统+架构一个 job，构建与测试同机完成）
   # ═══════════════════════════════════════════════════════════════
-  test:
-    needs: build-desktop
-    if: ${{ !cancelled() }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            artifact: TaiLerDownloader.so
-            lib_env: LD_LIBRARY_PATH
-          - os: windows-latest
-            artifact: TaiLerDownloader.dll
-            lib_env: PATH
-    runs-on: ${{ matrix.os }}
-    name: 测试 (${{ matrix.os }})
+  linux-arm64:
+    needs: resolve-deps
+    if: ${{ needs.resolve-deps.result == 'success' }}
+    runs-on: ubuntu-24.04-arm
+    name: Linux arm64 构建与测试 + Android arm (ubuntu-24.04-arm)
+    timeout-minutes: 180
 
     steps:
       - name: 📥 检出代码
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: 📥 下载构建产物
-        uses: actions/download-artifact@v8
+      - name: 📥 下载临时 Cargo.lock
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ matrix.artifact }}
+          name: cargo-lockfile
           path: .
 
-      - name: 🔧 安装 CMake 和 Clang (Ubuntu)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake clang llvm
+      - name: 🦀 安装 Rust 工具链 (stable + Android 目标)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: |
+            aarch64-linux-android
+            armv7-linux-androideabi
 
-      - name: 🔧 安装 CMake 和 LLVM (Windows)
-        if: runner.os == 'Windows'
+      - name: 🔧 安装系统依赖 (CMake/Clang-21/LLVM-21/lld-21/libclang-21/jq/unzip)
         run: |
-          choco install cmake llvm -y
-          echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+          set -euo pipefail
+          # Android arm 目标使用 arm64 宿主原生 clang/LLVM 交叉编译（配合 NDK sysroot），
+          # 不使用容器或 qemu 等模拟层。
+          # 固定使用与 NDK r30（clang 21）匹配的原生 arm64 clang-21/LLVM-21，避免 Ubuntu 24.04
+          # 自带 clang 18 无法编译 NDK r30 的 libc++ 21 头文件（__builtin_clzg/ctzg）。
+          sudo curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor --yes -o /usr/share/keyrings/llvm-snapshot.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.gpg arch=arm64] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" | sudo tee /etc/apt/sources.list.d/llvm-21.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y binutils cmake jq unzip clang-21 lld-21 llvm-21 libclang-21-dev
+
+      - name: 📦 缓存 Cargo (Linux arm64)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-linux-arm64-cargo-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', '.cargo/**') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-linux-arm64-cargo-
+
+      - name: 🏗️ 原生编译 Linux arm64
+        run: |
+          set -euo pipefail
+          echo "Host: $(uname -m)"
+          cargo build --release
+
+      - name: 📋 重命名 Linux arm64 产物
+        run: |
+          set -euo pipefail
+          cp target/release/libTaiLerDownloader.so TaiLerDownloader_arm64.so
+          echo "产物: TaiLerDownloader_arm64.so ($(du -h TaiLerDownloader_arm64.so | cut -f1))"
+
+      - name: 🔍 校验 Linux arm64 产物架构与导出符号
+        run: |
+          set -euo pipefail
+          bash scripts/validate_artifact.sh --kind elf --arch arm64 --file TaiLerDownloader_arm64.so
 
       - name: 🐍 安装 Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
 
-      - name: 🧪 运行基础加载测试
-        shell: bash
+      - name: 🧪 运行基础加载测试 (Linux arm64)
         run: |
+          set -euo pipefail
           echo "验证动态库可被加载..."
-          lib_name="${{ matrix.artifact }}"
           python3 -c "
-          import ctypes, sys, os
-          lib_name = '$lib_name'
+          import ctypes, sys
+          lib_name = 'TaiLerDownloader_arm64.so'
           try:
-              lib = ctypes.CDLL('./' + lib_name)
+              ctypes.CDLL('./' + lib_name)
               print(f'[SUCCESS] Load {lib_name}')
               sys.exit(0)
           except Exception as e:
@@ -716,127 +588,1085 @@ jobs:
               sys.exit(1)
           "
 
-      - name: 🦀 运行 Rust 单元测试
-        shell: bash
-        run: cargo test --workspace
-
-      - name: 🧪 运行 Python 测试
-        shell: bash
+      - name: 🦀 运行 Rust 单元测试 (Linux arm64 原生)
         run: |
-          pip install pytest
+          set -euo pipefail
+          cargo test --workspace
+
+      - name: 🧪 运行 Python 测试 (Linux arm64 原生)
+        run: |
+          set -euo pipefail
+          pip install pytest==9.2.0
           python -m pytest test/ -v --tb=short
 
+      - name: 📦 使用 UPX 5.1.1 压缩 Linux arm64 产物
+        uses: crazy-max/ghaction-upx@835d1b5f38e9e1d41855ba83b41b81f380a53642 # v4.1.0
+        with:
+          version: v5.1.1
+          files: TaiLerDownloader_arm64.so
+          args: --best --lzma
+
+      - name: 📤 上传 Linux arm64 产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TaiLerDownloader_arm64.so
+          path: TaiLerDownloader_arm64.so
+          retention-days: 30
+          if-no-files-found: error
+
+
+      - name: 📱 准备 Android NDK sysroot 与宿主原生 clang/LLVM 交叉工具链 (arm64 host)
+        run: |
+          set -euo pipefail
+          # GitHub ubuntu-24.04-arm 镜像未预装 Android SDK/NDK；NDK r30 只提供 linux-x86_64 主机工具链，
+          # 无法在 arm64 宿主上直接执行，也不能用容器/qemu 模拟。
+          # 这里只取 NDK 里的 sysroot / 头文件 / 库与运行时库，编译器/链接器/archiver/strip 全部使用
+          # 宿主原生安装的 clang/LLVM/lld（在 arm64 上原生产物直接运行）。
+          NDK_DIR="$HOME/android-ndk/${ANDROID_NDK_VERSION}"
+          if [ ! -f "$NDK_DIR/source.properties" ]; then
+            mkdir -p "$HOME/android-ndk"
+            curl -fL --retry 3 --retry-delay 5 -o /tmp/android-ndk-r30-linux.zip \
+              https://dl.google.com/android/repository/android-ndk-r30-linux.zip
+            echo "5107f898313790e449e87eee2183d9a20602dee9  /tmp/android-ndk-r30-linux.zip" | sha1sum -c -
+            rm -rf /tmp/android-ndk-unpack && mkdir -p /tmp/android-ndk-unpack
+            unzip -q /tmp/android-ndk-r30-linux.zip -d /tmp/android-ndk-unpack
+            rm -f /tmp/android-ndk-r30-linux.zip
+            NDK_EXTRACTED=$(find /tmp/android-ndk-unpack -maxdepth 1 -mindepth 1 -type d | head -1)
+            if [ -z "$NDK_EXTRACTED" ] || [ ! -d "$NDK_EXTRACTED" ]; then
+              echo "::error::Android NDK 解压目录缺失"
+              exit 1
+            fi
+            rm -rf "$NDK_DIR"
+            mv "$NDK_EXTRACTED" "$NDK_DIR"
+          fi
+
+          NDK_PREBUILT="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64"
+          NDK_SYSROOT="$NDK_PREBUILT/sysroot"
+          NDK_RES_DIR=$(find "$NDK_PREBUILT/lib/clang" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1 || true)
+          if [ ! -d "$NDK_SYSROOT" ] || [ -z "$NDK_RES_DIR" ]; then
+            echo "::error::Android NDK 目录不完整: $NDK_DIR"
+            exit 1
+          fi
+
+          HOST_CLANG_BIN="$(command -v clang-21 || command -v clang || true)"
+          if [ -z "$HOST_CLANG_BIN" ]; then
+            echo "::error::未找到宿主 clang-21/clang"
+            exit 1
+          fi
+          HOST_CLANG=$(readlink -f "$HOST_CLANG_BIN")
+          LLVM_BIN_DIR="$(dirname "$HOST_CLANG")"
+          LLVM_LIB_DIR="$(dirname "$LLVM_BIN_DIR")/lib"
+          HOST_CLANGXX="$LLVM_BIN_DIR/clang++"
+          if [ ! -x "$HOST_CLANGXX" ]; then
+            for c in clang++-21 clang++; do
+              cand="$(command -v "$c" 2>/dev/null || true)"
+              if [ -n "$cand" ]; then
+                HOST_CLANGXX="$(readlink -f "$cand")"
+                break
+              fi
+            done
+          fi
+          resolve_llvm_tool() {
+            local name="$1" found=""
+            if [ -x "$LLVM_BIN_DIR/$name" ]; then
+              found="$LLVM_BIN_DIR/$name"
+            elif [ -x "$LLVM_BIN_DIR/${name}-21" ]; then
+              found="$LLVM_BIN_DIR/${name}-21"
+            elif command -v "${name}-21" >/dev/null 2>&1; then
+              found="$(command -v "${name}-21")"
+            elif command -v "$name" >/dev/null 2>&1; then
+              found="$(command -v "$name")"
+            else
+              found=$(find /usr/lib/llvm-21/bin -maxdepth 1 -name "$name" 2>/dev/null | head -1 || true)
+            fi
+            [ -n "$found" ] && [ -x "$found" ] || { echo "::error::未找到宿主 LLVM 工具: $name" >&2; return 1; }
+            echo "$found"
+          }
+          LLD_BIN=$(resolve_llvm_tool ld.lld)
+          LLVM_AR=$(resolve_llvm_tool llvm-ar)
+          LLVM_RANLIB=$(resolve_llvm_tool llvm-ranlib)
+          LLVM_STRIP=$(resolve_llvm_tool llvm-strip)
+          LLVM_NM=$(resolve_llvm_tool llvm-nm)
+          LLVM_OBJCOPY=$(resolve_llvm_tool llvm-objcopy)
+          if [ ! -x "$HOST_CLANGXX" ]; then
+            echo "::error::未找到宿主 clang++: $HOST_CLANGXX"
+            exit 1
+          fi
+
+          # 合并 resource-dir：宿主 clang 自带内置头文件 + NDK 的 Android 运行时库（builtins/crt 等）。
+          HOST_RES_DIR="$("$HOST_CLANG" -print-resource-dir)"
+          TC_DIR="$HOME/android-native-tc"
+          mkdir -p "$TC_DIR/bin" "$TC_DIR/resource-dir/lib"
+          ln -sfn "$HOST_RES_DIR/include" "$TC_DIR/resource-dir/include"
+          ln -sfn "$NDK_RES_DIR/lib/linux" "$TC_DIR/resource-dir/lib/linux"
+
+          # 影子 NDK 目录：让 NDK 的 android.toolchain.cmake（btls-sys/BoringSSL CMake 构建使用）
+          # 在 arm64 宿主上解析到宿主原生的 clang/LLVM 工具，而不是 NDK 内的 x86_64 二进制。
+          SHADOW_NDK="$HOME/android-native-ndk"
+          SHADOW_PREBUILT="$SHADOW_NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          mkdir -p "$SHADOW_PREBUILT/bin"
+          # runner 上的 CMake 3.31 在 arm64 宿主上仍按 x86_64/其它 分支把 Android host tag 判为 linux-x86，
+          # 4.5 则判为 linux-arm64；这里把两个 tag 都指向影子 prebuilt 目录，避免 CMake 找不到统一工具链 sysroot。
+          ln -sfn linux-x86_64 "$SHADOW_NDK/toolchains/llvm/prebuilt/linux-x86"
+          ln -sfn linux-x86_64 "$SHADOW_NDK/toolchains/llvm/prebuilt/linux-arm64"
+          ln -sfn "$NDK_DIR/source.properties" "$SHADOW_NDK/source.properties"
+          ln -sfn "$NDK_DIR/build" "$SHADOW_NDK/build"
+          ln -sfn "$NDK_SYSROOT" "$SHADOW_PREBUILT/sysroot"
+          ln -sfn "$NDK_PREBUILT/include" "$SHADOW_PREBUILT/include"
+          ln -sfn "$NDK_PREBUILT/lib" "$SHADOW_PREBUILT/lib"
+          cat > "$SHADOW_PREBUILT/bin/clang" <<EOF
+          #!/bin/sh
+          exec "$HOST_CLANG" -Qunused-arguments --sysroot="$NDK_SYSROOT" -resource-dir="$TC_DIR/resource-dir" --rtlib=compiler-rt -fuse-ld="$LLD_BIN" "\$@"
+          EOF
+          cat > "$SHADOW_PREBUILT/bin/clang++" <<EOF
+          #!/bin/sh
+          exec "$HOST_CLANGXX" -Qunused-arguments --sysroot="$NDK_SYSROOT" -resource-dir="$TC_DIR/resource-dir" --rtlib=compiler-rt -fuse-ld="$LLD_BIN" -stdlib=libc++ "\$@"
+          EOF
+          chmod +x "$SHADOW_PREBUILT/bin/clang" "$SHADOW_PREBUILT/bin/clang++"
+          ln -sfn "$LLVM_AR" "$SHADOW_PREBUILT/bin/llvm-ar"
+          ln -sfn "$LLVM_RANLIB" "$SHADOW_PREBUILT/bin/llvm-ranlib"
+          ln -sfn "$LLVM_STRIP" "$SHADOW_PREBUILT/bin/llvm-strip"
+          ln -sfn "$LLVM_NM" "$SHADOW_PREBUILT/bin/llvm-nm"
+          ln -sfn "$LLVM_OBJCOPY" "$SHADOW_PREBUILT/bin/llvm-objcopy"
+
+          # 每个 Android 目标一套 NDK 命名的 clang wrapper（显式 --target/--sysroot，供 cc-rs 与 rustc 链接器使用），
+          # 以及对应的 CMake toolchain 文件（供 btls-sys/BoringSSL 的 CMake 构建使用，不执行 NDK 内 x86_64 工具）。
+          for spec in "arm64-v8a aarch64 aarch64-linux-android21" "armeabi-v7a armv7-a armv7a-linux-androideabi21"; do
+            set -- $spec
+            ANDROID_ABI_NAME="$1"
+            CMAKE_PROCESSOR="$2"
+            CLANG_TRIPLE="$3"
+            cat > "$TC_DIR/bin/${CLANG_TRIPLE}-clang" <<EOF
+          #!/bin/sh
+          exec "$HOST_CLANG" -Qunused-arguments --target=$CLANG_TRIPLE --sysroot="$NDK_SYSROOT" -resource-dir="$TC_DIR/resource-dir" --rtlib=compiler-rt -fuse-ld="$LLD_BIN" "\$@"
+          EOF
+            cat > "$TC_DIR/bin/${CLANG_TRIPLE}-clang++" <<EOF
+          #!/bin/sh
+          exec "$HOST_CLANGXX" -Qunused-arguments --target=$CLANG_TRIPLE --sysroot="$NDK_SYSROOT" -resource-dir="$TC_DIR/resource-dir" --rtlib=compiler-rt -fuse-ld="$LLD_BIN" -stdlib=libc++ "\$@"
+          EOF
+            chmod +x "$TC_DIR/bin/${CLANG_TRIPLE}-clang" "$TC_DIR/bin/${CLANG_TRIPLE}-clang++"
+            cat > "$TC_DIR/android-${ANDROID_ABI_NAME}.cmake" <<EOF
+          set(CMAKE_SYSTEM_NAME Android)
+          set(CMAKE_SYSTEM_VERSION 21)
+          set(CMAKE_SYSTEM_PROCESSOR $CMAKE_PROCESSOR)
+          set(CMAKE_C_COMPILER "$TC_DIR/bin/${CLANG_TRIPLE}-clang")
+          set(CMAKE_CXX_COMPILER "$TC_DIR/bin/${CLANG_TRIPLE}-clang++")
+          set(CMAKE_ASM_COMPILER "$TC_DIR/bin/${CLANG_TRIPLE}-clang")
+          set(CMAKE_AR "$LLVM_AR" CACHE FILEPATH "")
+          set(CMAKE_RANLIB "$LLVM_RANLIB" CACHE FILEPATH "")
+          set(CMAKE_STRIP "$LLVM_STRIP" CACHE FILEPATH "")
+          EOF
+          done
+
+          echo "Host: $(uname -m)"
+          "$HOST_CLANG" --version | head -2
+          "$LLD_BIN" --version | head -1
+          echo "Android NDK sysroot: $NDK_SYSROOT"
+          echo "Native toolchain: $TC_DIR"
+          {
+            echo "ANDROID_NDK_HOME=$SHADOW_NDK"
+            echo "ANDROID_NDK_ROOT=$SHADOW_NDK"
+            echo "ANDROID_NDK_SYSROOT=$NDK_SYSROOT"
+            echo "ANDROID_NATIVE_TC=$TC_DIR"
+            echo "ANDROID_NATIVE_RESOURCE_DIR=$TC_DIR/resource-dir"
+            echo "LLVM_BIN_DIR=$LLVM_BIN_DIR"
+            echo "LLVM_LIB_DIR=$LLVM_LIB_DIR"
+            echo "LLVM_STRIP_BIN=$LLVM_STRIP"
+            echo "LIBCLANG_PATH=$LLVM_LIB_DIR"
+          } >> "$GITHUB_ENV"
+
+      # ── Android arm64-v8a ──
+      - name: 📱 构建并校验 Android arm64-v8a
+        run: |
+          set -euo pipefail
+          TC_DIR="${ANDROID_NATIVE_TC:-$HOME/android-native-tc}"
+          SYSROOT="${ANDROID_NDK_SYSROOT:-$HOME/android-ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/sysroot}"
+          RES_DIR="${ANDROID_NATIVE_RESOURCE_DIR:-$TC_DIR/resource-dir}"
+          export CC_aarch64_linux_android="$TC_DIR/bin/aarch64-linux-android21-clang"
+          export CXX_aarch64_linux_android="$TC_DIR/bin/aarch64-linux-android21-clang++"
+          export AR_aarch64_linux_android="$LLVM_BIN_DIR/llvm-ar"
+          export RANLIB_aarch64_linux_android="$LLVM_BIN_DIR/llvm-ranlib"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$AR_aarch64_linux_android"
+          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--target=aarch64-linux-android21 --sysroot=$SYSROOT -resource-dir=$RES_DIR"
+          export CMAKE_TOOLCHAIN_FILE="$TC_DIR/android-arm64-v8a.cmake"
+          export LD_LIBRARY_PATH="${LLVM_LIB_DIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          cargo build --release --target aarch64-linux-android --features android
+          cp target/aarch64-linux-android/release/libTaiLerDownloader.so TaiLerDownloader_android_arm64.so
+          "$LLVM_STRIP_BIN" TaiLerDownloader_android_arm64.so
+          bash scripts/validate_artifact.sh --kind elf --arch arm64 --require-jni --file TaiLerDownloader_android_arm64.so
+
+      - name: 📤 上传 Android arm64-v8a 产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TaiLerDownloader_android_arm64.so
+          path: TaiLerDownloader_android_arm64.so
+          retention-days: 30
+          if-no-files-found: error
+
+      # ── Android armeabi-v7a ──
+      - name: 📱 构建并校验 Android armeabi-v7a
+        run: |
+          set -euo pipefail
+          TC_DIR="${ANDROID_NATIVE_TC:-$HOME/android-native-tc}"
+          SYSROOT="${ANDROID_NDK_SYSROOT:-$HOME/android-ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/sysroot}"
+          RES_DIR="${ANDROID_NATIVE_RESOURCE_DIR:-$TC_DIR/resource-dir}"
+          export CC_armv7_linux_androideabi="$TC_DIR/bin/armv7a-linux-androideabi21-clang"
+          export CXX_armv7_linux_androideabi="$TC_DIR/bin/armv7a-linux-androideabi21-clang++"
+          export AR_armv7_linux_androideabi="$LLVM_BIN_DIR/llvm-ar"
+          export RANLIB_armv7_linux_androideabi="$LLVM_BIN_DIR/llvm-ranlib"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$CC_armv7_linux_androideabi"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_AR="$AR_armv7_linux_androideabi"
+          export BINDGEN_EXTRA_CLANG_ARGS_armv7_linux_androideabi="--target=armv7a-linux-androideabi21 --sysroot=$SYSROOT -resource-dir=$RES_DIR"
+          export CMAKE_TOOLCHAIN_FILE="$TC_DIR/android-armeabi-v7a.cmake"
+          export LD_LIBRARY_PATH="${LLVM_LIB_DIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          cargo build --release --target armv7-linux-androideabi --features android
+          cp target/armv7-linux-androideabi/release/libTaiLerDownloader.so TaiLerDownloader_android_armv7.so
+          "$LLVM_STRIP_BIN" TaiLerDownloader_android_armv7.so
+          bash scripts/validate_artifact.sh --kind elf --arch armv7 --require-jni --file TaiLerDownloader_android_armv7.so
+
+      - name: 📤 上传 Android armeabi-v7a 产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TaiLerDownloader_android_armv7.so
+          path: TaiLerDownloader_android_armv7.so
+          retention-days: 30
+          if-no-files-found: error
+
+
   # ═══════════════════════════════════════════════════════════════
-  #  测试 (macOS 原生，独立于 Linux/Windows 测试)
+  #  Windows x64：原生构建 + 原生测试
   # ═══════════════════════════════════════════════════════════════
-  test-macos:
-    needs: build-macos
-    if: ${{ !cancelled() }}
-    runs-on: macos-latest
-    name: 测试 (macos-latest)
+  windows-x64:
+    needs: resolve-deps
+    if: ${{ needs.resolve-deps.result == 'success' }}
+    runs-on: windows-latest
+    name: Windows x64 构建与测试 (windows-latest)
+    timeout-minutes: 90
 
     steps:
       - name: 📥 检出代码
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: 📥 下载构建产物
-        uses: actions/download-artifact@v8
+      - name: 📥 下载临时 Cargo.lock
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: TaiLerDownloader_arm64.dylib
+          name: cargo-lockfile
           path: .
 
-      - name: 📋 重命名产物 (macOS)
-        shell: bash
-        run: mv TaiLerDownloader_arm64.dylib TaiLerDownloader.dylib
+      - name: 🦀 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-pc-windows-msvc
 
-      - name: 🔧 安装 CMake 和 Clang (macOS)
+      - name: 🔧 安装 CMake 和 LLVM (Windows)
         run: |
-          brew install cmake llvm || true
-          echo "$(brew --prefix llvm)/bin" >> $GITHUB_PATH
+          choco install cmake llvm -y
+          echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+
+      - name: 📦 缓存 Cargo (Windows x64)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-windows-x64-cargo-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', '.cargo/**') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-windows-x64-cargo-
+
+      - name: 🏗️ 原生编译 Windows x64
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: 📋 重命名 Windows x64 产物
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp target/x86_64-pc-windows-msvc/release/TaiLerDownloader.dll TaiLerDownloader.dll
+          echo "产物: TaiLerDownloader.dll ($(du -h TaiLerDownloader.dll | cut -f1))"
+
+      - name: 🔍 校验 Windows x64 产物架构与导出符号
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/validate_artifact.sh --kind pe --arch x86_64 --file TaiLerDownloader.dll
 
       - name: 🐍 安装 Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
 
-      - name: 🧪 运行基础加载测试
+      - name: 🧪 运行基础加载测试 (Windows x64)
         shell: bash
         run: |
+          set -euo pipefail
           echo "验证动态库可被加载..."
           python3 -c "
           import ctypes, sys
+          lib_name = 'TaiLerDownloader.dll'
           try:
-              ctypes.CDLL('./TaiLerDownloader.dylib')
-              print('[SUCCESS] Load TaiLerDownloader.dylib')
+              ctypes.CDLL('./' + lib_name)
+              print(f'[SUCCESS] Load {lib_name}')
               sys.exit(0)
           except Exception as e:
               print(f'[FAILED] error: {e}')
               sys.exit(1)
           "
 
-      - name: 🦀 运行 Rust 单元测试
-        shell: bash
-        run: cargo test --workspace
-
-      - name: 🧪 运行 Python 测试
+      - name: 🦀 运行 Rust 单元测试 (Windows x64 原生)
         shell: bash
         run: |
-          pip install pytest
+          set -euo pipefail
+          cargo test --workspace
+
+      - name: 🧪 运行 Python 测试 (Windows x64 原生)
+        shell: bash
+        run: |
+          set -euo pipefail
+          pip install pytest==9.2.0
           python -m pytest test/ -v --tb=short
+
+      - name: 🔧 安装 UPX (Windows x64)
+        run: choco install upx -y
+
+      - name: 📦 使用 UPX 压缩 Windows x64 产物
+        run: upx --best --lzma TaiLerDownloader.dll
+
+      - name: 📤 上传 Windows x64 产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TaiLerDownloader.dll
+          path: TaiLerDownloader.dll
+          retention-days: 30
+          if-no-files-found: error
+
+  # ═══════════════════════════════════════════════════════════════
+  #  Windows arm64：原生构建 + 原生测试
+  # ═══════════════════════════════════════════════════════════════
+  windows-arm64:
+    needs: resolve-deps
+    if: ${{ needs.resolve-deps.result == 'success' }}
+    runs-on: windows-11-arm
+    name: Windows arm64 构建与测试 (windows-11-arm)
+    timeout-minutes: 90
+
+    steps:
+      - name: 📥 检出代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: 📥 下载临时 Cargo.lock
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cargo-lockfile
+          path: .
+
+      - name: 🦀 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: aarch64-pc-windows-msvc
+
+      - name: 🔧 安装 CMake 和 LLVM (Windows arm64)
+        run: |
+          choco install cmake llvm -y
+          echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+
+      - name: 📦 缓存 Cargo (Windows arm64)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-windows-arm64-cargo-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', '.cargo/**') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-windows-arm64-cargo-
+
+      - name: 🔧 配置 Windows arm64 CMake 工具链 (关闭 BoringSSL 汇编)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # windows-11-arm 原生构建时 btls-sys 不再走交叉编译分支，BoringSSL CMake 会按宿主误判为 x64 并强制要求 NASM；
+          # 通过工具链文件关闭汇编，改走纯 C 路径，并固定动态 CRT，避免 debug(test) 构建与 Rust 链接 CRT 不一致。
+          cat > "$RUNNER_TEMP/arm64-noasm.cmake" <<'EOF'
+          set(OPENSSL_NO_ASM ON CACHE BOOL "" FORCE)
+          set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL" CACHE STRING "" FORCE)
+          EOF
+          cat "$RUNNER_TEMP/arm64-noasm.cmake"
+
+      - name: 🏗️ 原生编译 Windows arm64
+        env:
+          CMAKE_TOOLCHAIN_FILE_aarch64-pc-windows-msvc: ${{ runner.temp }}/arm64-noasm.cmake
+          CMAKE_TOOLCHAIN_FILE_aarch64_pc_windows_msvc: ${{ runner.temp }}/arm64-noasm.cmake
+        run: cargo build --release --target aarch64-pc-windows-msvc
+
+      - name: 📋 重命名 Windows arm64 产物
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp target/aarch64-pc-windows-msvc/release/TaiLerDownloader.dll TaiLerDownloader_arm64.dll
+          echo "产物: TaiLerDownloader_arm64.dll ($(du -h TaiLerDownloader_arm64.dll | cut -f1))"
+
+      - name: 🔪 使用 llvm-strip 减小 Windows arm64 体积
+        run: llvm-strip TaiLerDownloader_arm64.dll
+
+      - name: 🔍 校验 Windows arm64 产物架构与导出符号
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/validate_artifact.sh --kind pe --arch arm64 --file TaiLerDownloader_arm64.dll
+
+      - name: 🐍 安装 Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: 🧪 运行基础加载测试 (Windows arm64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "验证动态库可被加载..."
+          python3 -c "
+          import ctypes, sys
+          lib_name = 'TaiLerDownloader_arm64.dll'
+          try:
+              ctypes.CDLL('./' + lib_name)
+              print(f'[SUCCESS] Load {lib_name}')
+              sys.exit(0)
+          except Exception as e:
+              print(f'[FAILED] error: {e}')
+              sys.exit(1)
+          "
+
+      - name: 🦀 运行 Rust 单元测试 (Windows arm64 原生)
+        shell: bash
+        env:
+          CMAKE_TOOLCHAIN_FILE_aarch64-pc-windows-msvc: ${{ runner.temp }}/arm64-noasm.cmake
+          CMAKE_TOOLCHAIN_FILE_aarch64_pc_windows_msvc: ${{ runner.temp }}/arm64-noasm.cmake
+        run: |
+          set -euo pipefail
+          cargo test --workspace
+
+      - name: 🧪 运行 Python 测试 (Windows arm64 原生)
+        shell: bash
+        run: |
+          set -euo pipefail
+          pip install pytest==9.2.0
+          python -m pytest test/ -v --tb=short
+
+      - name: 📤 上传 Windows arm64 产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TaiLerDownloader_arm64.dll
+          path: TaiLerDownloader_arm64.dll
+          retention-days: 30
+          if-no-files-found: error
+
+  # ═══════════════════════════════════════════════════════════════
+  #  Apple lane 门禁：汇总独立 Apple workflow 的 job 结论
+  #  cancelled（runner 容量/排队超时）容忍；failure/timed_out 真实失败必须阻断
+  # ═══════════════════════════════════════════════════════════════
+  apple-gate:
+    needs: resolve-deps
+    if: ${{ needs.resolve-deps.result == 'success' }}
+    runs-on: ubuntu-latest
+    name: Apple lane 门禁 (cancelled 自动重排 / failure 阻断)
+    # 时间预算：重排只 rerun 同一次 Apple run 的 macos-arm64 job（最多 3 次，不新建整条 run）；
+    # macos-x86_64 与 Intel fallback 串行。最坏单次 15m 排队 + 75m 原生 job 超时（或 x86 45m + fallback 60m）；
+    # 叠加轮询开销，轮询上限 345m，job timeout 360m（GitHub 6 小时硬上限），不让 gate 自身先超时。
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      actions: write
+    outputs:
+      apple_run_id: ${{ steps.wait_apple.outputs.run-id }}
+    steps:
+      - name: 🍎 Apple lane 重排与判定（最多 3 次尝试）
+        id: wait_apple
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN_ID: ${{ github.run_id }}
+          CHECKOUT_REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          IS_FORK_PR: ${{ github.event.pull_request.head.repo.fork || false }}
+        run: |
+          set -euo pipefail
+          classify_jobs() {
+            local label="$1"
+            local failed=0 cancelled=0 success=0 skipped=0 other_cancelled=0 name conclusion
+            local prepare="missing" x86="missing" arm64="missing" fallback="missing"
+            CLASSIFY_CANCELLED=0
+            CLASSIFY_NATIVE_OK=0
+            CLASSIFY_FALLBACK_OK=0
+            CLASSIFY_ARM64="missing"
+            CLASSIFY_FALLBACK="missing"
+            while IFS='|' read -r name conclusion; do
+              [ -n "${name:-}" ] || continue
+              echo "  [${label}] ${name}: ${conclusion}"
+              case "$conclusion" in
+                abandoned)
+                  echo "  [${label}] ${name}: abandoned 视为 cancelled（runner 队列超时未获取到机器）"
+                  conclusion="cancelled"
+                  ;;
+              esac
+              case "$conclusion" in
+                success) success=$((success+1)) ;;
+                skipped) skipped=$((skipped+1)) ;;
+                cancelled) ;;
+                *) echo "::error::${label} 真实失败: ${name} (${conclusion})"; failed=1 ;;
+              esac
+              case "$name" in
+                *fallback*|*回退*) fallback="$conclusion" ;;
+                *"macOS arm64"*) arm64="$conclusion" ;;
+                *"macOS x86_64"*) x86="$conclusion" ;;
+                *"Cargo.lock"*) prepare="$conclusion" ;;
+                *)
+                  if [ "$conclusion" = "cancelled" ]; then
+                    other_cancelled=$((other_cancelled+1))
+                  fi
+                  ;;
+              esac
+            done
+            CLASSIFY_ARM64="$arm64"
+            CLASSIFY_FALLBACK="$fallback"
+
+            if [ "$prepare" = "missing" ] || [ "$x86" = "missing" ] || [ "$arm64" = "missing" ]; then
+              echo "::error::${label} 缺少关键 job（prepare=${prepare}, x86=${x86}, arm64=${arm64}）"
+              failed=1
+            fi
+
+            # prepare / x86 被取消仍按现有约定视为 cancelled（可重排/次数用尽按兜底规则）
+            if [ "$prepare" = "cancelled" ] || [ "$x86" = "cancelled" ]; then
+              cancelled=$((cancelled+1))
+            fi
+
+            # arm64 主 job 与 fallback 配对判定：
+            # 原生成功才算原生通过；fallback 成功仅记录产物可用，不提前结束重排
+            case "$arm64" in
+              success)
+                CLASSIFY_NATIVE_OK=1
+                echo "  [${label}] arm64 主 job 成功（fallback=${fallback}）"
+                case "$fallback" in
+                  cancelled)
+                    echo "::warning::${label} arm64 主 job 成功但 fallback 为 cancelled，按 cancelled 容忍"
+                    cancelled=$((cancelled+1))
+                    ;;
+                  failure|timed_out|startup_failure|action_required)
+                    echo "::error::${label} arm64 主 job 成功但 fallback 真实失败（${fallback}）"
+                    failed=1
+                    ;;
+                esac
+                ;;
+              cancelled)
+                case "$fallback" in
+                  success)
+                    CLASSIFY_FALLBACK_OK=1
+                    echo "  [${label}] arm64 主 job cancelled/abandoned，fallback 成功产出产物（仅保底，仍需继续重排原生）"
+                    cancelled=$((cancelled+1))
+                    ;;
+                  cancelled)
+                    echo "  [${label}] arm64 主 job cancelled 且 fallback 也 cancelled → 按 cancelled 容忍"
+                    cancelled=$((cancelled+1))
+                    ;;
+                  failure|timed_out|startup_failure|action_required)
+                    echo "::error::${label} arm64 主 job cancelled 但 fallback 真实失败（${fallback}）"
+                    failed=1
+                    ;;
+                  *)
+                    echo "::error::${label} arm64 主 job cancelled 但 fallback 状态异常（${fallback}）"
+                    failed=1
+                    ;;
+                esac
+                ;;
+              skipped)
+                echo "  [${label}] arm64 主 job skipped（fallback=${fallback}）→ 原生未成功，按 cancelled 处理"
+                cancelled=$((cancelled+1))
+                case "$fallback" in
+                  success) CLASSIFY_FALLBACK_OK=1 ;;
+                  failure|timed_out|startup_failure|action_required)
+                    echo "::error::${label} arm64 主 job skipped 但 fallback 真实失败（${fallback}）"
+                    failed=1
+                    ;;
+                esac
+                ;;
+              *)
+                echo "::error::${label} arm64 主 job 异常: ${arm64}"
+                failed=1
+                ;;
+            esac
+
+            cancelled=$((cancelled + other_cancelled))
+            [ "$cancelled" -gt 0 ] && CLASSIFY_CANCELLED=1
+            echo "[${label}] success=${success}, skipped=${skipped}, cancelled=${cancelled}, failed=${failed}, arm64=${arm64}, fallback=${fallback}, native_ok=${CLASSIFY_NATIVE_OK}, fallback_ok=${CLASSIFY_FALLBACK_OK}"
+            [ "$failed" -eq 0 ]
+          }
+
+          # 受控自检：覆盖原生成功 / arm64 cancelled+fallback 成功（仍需重排）/ 双 cancelled / failure / timed_out 等组合
+          selftest_jobs() {
+            printf '准备临时 Cargo.lock|%s\nmacOS x86_64 构建与测试 (macos-26-intel)|%s\nmacOS arm64 + iOS 构建与测试 (macos-26)|%s\nmacOS arm64 + iOS 回退交叉构建 (macos-26-intel fallback)|%s\n' "$1" "$2" "$3" "$4"
+          }
+          selftest_expect_ok() {
+            local label="$1" expect_cancelled="$2" expect_native="$3" expect_fallback="$4" input
+            input="$(selftest_jobs "$5" "$6" "$7" "$8")"
+            if ! classify_jobs "$label" <<< "$input"; then
+              echo "::error::门禁自检失败：${label} 不应被判定为失败"
+              exit 1
+            fi
+            if [ "$CLASSIFY_CANCELLED" -ne "$expect_cancelled" ]; then
+              echo "::error::门禁自检失败：${label} cancelled 标记应为 ${expect_cancelled}，实际 ${CLASSIFY_CANCELLED}"
+              exit 1
+            fi
+            if [ "$CLASSIFY_NATIVE_OK" -ne "$expect_native" ] || [ "$CLASSIFY_FALLBACK_OK" -ne "$expect_fallback" ]; then
+              echo "::error::门禁自检失败：${label} native_ok/fallback_ok 应为 ${expect_native}/${expect_fallback}，实际 ${CLASSIFY_NATIVE_OK}/${CLASSIFY_FALLBACK_OK}"
+              exit 1
+            fi
+          }
+          selftest_expect_fail() {
+            local label="$1" input
+            input="$(selftest_jobs "$2" "$3" "$4" "$5")"
+            if classify_jobs "$label" <<< "$input" >/dev/null 2>&1; then
+              echo "::error::门禁自检失败：${label} 必须被判定为失败"
+              exit 1
+            fi
+          }
+
+          selftest_expect_ok "门禁自检-arm64原生成功" 0 1 0 success success success skipped
+          selftest_expect_ok "门禁自检-arm64取消但fallback成功需继续重排" 1 0 1 success success cancelled success
+          selftest_expect_ok "门禁自检-arm64 abandoned但fallback成功需继续重排" 1 0 1 success success abandoned success
+          selftest_expect_ok "门禁自检-arm64与fallback双取消" 1 0 0 success success cancelled cancelled
+          selftest_expect_ok "门禁自检-arm64 abandoned且fallback取消" 1 0 0 success success abandoned cancelled
+          selftest_expect_ok "门禁自检-arm64取消且fallback abandoned" 1 0 0 success success cancelled abandoned
+          selftest_expect_ok "门禁自检-x86取消容忍" 1 1 0 success cancelled success skipped
+          selftest_expect_ok "门禁自检-arm64成功且fallback异常cancelled" 1 1 0 success success success cancelled
+          selftest_expect_fail "门禁自检-arm64 failure" success success failure skipped
+          selftest_expect_fail "门禁自检-arm64 timed_out" success success timed_out skipped
+          selftest_expect_fail "门禁自检-fallback failure" success success cancelled failure
+          selftest_expect_fail "门禁自检-fallback timed_out" success success cancelled timed_out
+          selftest_expect_fail "门禁自检-fallback abandoned+arm64 failure" success success failure abandoned
+          selftest_expect_fail "门禁自检-arm64取消但fallback未执行" success success cancelled skipped
+          selftest_expect_fail "门禁自检-x86 failure" success failure success skipped
+          echo "✅ 门禁判定自检通过：仅原生成功才直接通过，fallback 成功仅记录产物并继续重排，双 cancelled 容忍，failure/timed_out/异常阻断"
+
+          merge_job_attempts() {
+            python3 -c '
+          import sys
+          latest = {}
+          for line in sys.stdin:
+              parts = line.rstrip("\n").split("\t")
+              if len(parts) < 5:
+                  continue
+              name, conclusion, attempt, jid, status = parts[:5]
+              if conclusion in ("", "null"):
+                  conclusion = status or "unknown"
+              try:
+                  att = int(attempt)
+              except ValueError:
+                  att = 1
+              try:
+                  jid_n = int(jid)
+              except ValueError:
+                  jid_n = 0
+              prev = latest.get(name)
+              if prev is None or att > prev[1] or (att == prev[1] and jid_n > prev[2]):
+                  latest[name] = (conclusion, att, jid_n)
+          for name in sorted(latest):
+              print(f"{name}|{latest[name][0]}")
+          '
+          }
+
+          fetch_run_jobs() {
+            local run_id="$1" out="$2"
+            # 同一次 run 可能包含多个 attempt（单 job 重跑）；filter=all 后按 job 名取最新 attempt/最新 id 的有效结论
+            gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs?per_page=100&filter=all" --paginate \
+              --jq '.jobs[] | [.name, (.conclusion // ""), ((.run_attempt // 1) | tostring), (.id | tostring), (.status // "")] | @tsv' \
+              | merge_job_attempts > "$out"
+          }
+
+          latest_arm64_job_sig() {
+            local run_id="$1"
+            gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs?per_page=100&filter=all" --paginate \
+              --jq '[.jobs[] | select((.name | startswith("macOS arm64")) and ((.name | contains("回退")) | not) and ((.name | contains("fallback")) | not))] | sort_by([(.run_attempt // 1), .id]) | last | [(.id | tostring), (.status // ""), (.conclusion // ""), (.started_at // ""), (.completed_at // "")] | join("|")'
+          }
+
+          # 门禁自检：同一 run 重跑 macos-arm64 后，取最新 attempt 的有效结论（arm64=success, fallback=skipped）
+          MERGED_TEST_FILE="$(mktemp)"
+          printf '准备临时 Cargo.lock\tsuccess\t1\t11\tcompleted\nmacOS x86_64 构建与测试 (macos-26-intel)\tsuccess\t1\t12\tcompleted\nmacOS arm64 + iOS 构建与测试 (macos-26)\tcancelled\t1\t13\tcompleted\nmacOS arm64 + iOS 回退交叉构建 (macos-26-intel fallback)\tsuccess\t1\t14\tcompleted\nmacOS arm64 + iOS 构建与测试 (macos-26)\tsuccess\t2\t23\tcompleted\nmacOS arm64 + iOS 回退交叉构建 (macos-26-intel fallback)\tskipped\t2\t24\tcompleted\n' | merge_job_attempts > "$MERGED_TEST_FILE"
+          if ! classify_jobs "门禁自检-同run重跑后的有效job合并" < "$MERGED_TEST_FILE" >/dev/null 2>&1; then
+            rm -f "$MERGED_TEST_FILE"
+            echo "::error::门禁自检失败：同一 run 重跑后的有效 job 合并不应判定失败"
+            exit 1
+          fi
+          if [ "${CLASSIFY_NATIVE_OK:-0}" -ne 1 ] || [ "${CLASSIFY_FALLBACK:-}" != "skipped" ]; then
+            rm -f "$MERGED_TEST_FILE"
+            echo "::error::门禁自检失败：同 run 重跑合并后应得到 native_ok=1/fallback=skipped，实际 native_ok=${CLASSIFY_NATIVE_OK:-?} fallback=${CLASSIFY_FALLBACK:-?}"
+            exit 1
+          fi
+          rm -f "$MERGED_TEST_FILE"
+          echo "✅ 门禁重跑自检通过：同 run 重跑后按最新 attempt 归并有效 job 结论"
+
+          OVERALL_DEADLINE=$(( $(date +%s) + 20700 ))
+          MAIN_CREATED_AT=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" --jq .created_at)
+          FINAL_RUN_ID=""
+          NATIVE_RUN_ID=""
+          FALLBACK_RUN_ID=""
+          RUN_ID=""
+          ATTEMPT=1
+
+          while [ "$ATTEMPT" -le 3 ]; do
+            echo "===== Apple 第 ${ATTEMPT}/3 次尝试开始 ====="
+            if [ "$ATTEMPT" -eq 1 ]; then
+              if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+                echo "第 1/3 次尝试：workflow_dispatch 手动触发 Apple workflow"
+                if ! gh workflow run apple_build.yml --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH" \
+                  -f source_run_id="$SOURCE_RUN_ID" -f checkout_ref="$CHECKOUT_REF" -f attempt="1"; then
+                  echo "::error::第 1/3 次尝试触发 Apple workflow 失败（API 拒绝/权限不足/run 状态不允许）"
+                  exit 1
+                fi
+              fi
+
+              for wait in $(seq 1 36); do
+                if [ "$GITHUB_EVENT_NAME" != "workflow_dispatch" ]; then
+                  RUN_ID=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow apple_build.yml --limit 30 \
+                    --json databaseId,createdAt,displayTitle,event,headSha \
+                    | python3 -c '
+          import sys, json, datetime
+          event, run_id, sha, main_created = sys.argv[1:5]
+          fmt = "%Y-%m-%dT%H:%M:%SZ"
+          base = datetime.datetime.strptime(main_created, fmt).replace(tzinfo=datetime.timezone.utc)
+          runs = json.load(sys.stdin)
+          cands = []
+          for r in runs:
+              t = datetime.datetime.strptime(r["createdAt"], fmt).replace(tzinfo=datetime.timezone.utc)
+              if event == "workflow_dispatch":
+                  if r.get("displayTitle") == f"Apple build ({run_id}) attempt 1":
+                      cands.append((t, r["databaseId"]))
+              elif r.get("headSha") == sha and r.get("event") == event and t >= base - datetime.timedelta(seconds=120):
+                  cands.append((t, r["databaseId"]))
+          cands.sort()
+          print(cands[-1][1] if cands else "")
+          ' "$GITHUB_EVENT_NAME" "$SOURCE_RUN_ID" "$PR_HEAD_SHA" "$MAIN_CREATED_AT")
+                else
+                  RUN_ID=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow apple_build.yml --limit 30 \
+                    --json databaseId,displayTitle \
+                    | python3 -c 'import sys,json; target=sys.argv[1]; runs=json.load(sys.stdin); m=[r["databaseId"] for r in runs if r.get("displayTitle")==target]; print(m[0] if m else "")' \
+                      "Apple build (${SOURCE_RUN_ID}) attempt 1")
+                fi
+                [ -n "$RUN_ID" ] && break
+                echo "等待第 1/3 次 Apple run 创建（第 ${wait} 次）..."
+                sleep 5
+              done
+              [ -n "$RUN_ID" ] || { echo "::error::未找到 Apple 第 1/3 次尝试的 run"; exit 1; }
+              echo "第 1/3 次尝试 Apple run: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}"
+            else
+              echo "准备重排：第 ${ATTEMPT}/3 次尝试只 rerun 同一个 Apple run 的 macos-arm64 job（不新建整条 run）"
+              PREV_SIG=$(latest_arm64_job_sig "$RUN_ID" || true)
+              ARM64_JOB_ID="${PREV_SIG%%|*}"
+              if [ -z "$ARM64_JOB_ID" ] || [ "$ARM64_JOB_ID" = "null" ]; then
+                echo "::error::Apple 第 ${ATTEMPT}/3 次重排前未找到 macos-arm64 job（run=${RUN_ID}）"
+                exit 1
+              fi
+              echo "重排目标：run=${RUN_ID}, macos-arm64 job_id=${ARM64_JOB_ID}, 重跑前状态=${PREV_SIG#*|}"
+              if ! gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/jobs/${ARM64_JOB_ID}/rerun" \
+                -H "Accept: application/vnd.github+json" >/dev/null; then
+                echo "::error::Apple 第 ${ATTEMPT}/3 次重排调用 rerun job ${ARM64_JOB_ID} API 失败"
+                exit 1
+              fi
+              RERUN_STARTED=0
+              for wait in $(seq 1 36); do
+                RUN_STATUS_NOW=$(gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" --json status --jq .status)
+                CUR_SIG=$(latest_arm64_job_sig "$RUN_ID" || true)
+                if [ "$RUN_STATUS_NOW" != "completed" ] || [ "$CUR_SIG" != "$PREV_SIG" ]; then
+                  RERUN_STARTED=1
+                  echo "已观察到重跑开始：run_status=${RUN_STATUS_NOW}, job_sig=${CUR_SIG#*|}"
+                  break
+                fi
+                echo "等待 macos-arm64 重跑启动（第 ${wait} 次）..."
+                sleep 5
+              done
+              if [ "$RERUN_STARTED" -ne 1 ]; then
+                echo "::error::Apple 第 ${ATTEMPT}/3 次重排已调用 rerun job，但 180 秒内未观察到新执行开始"
+                exit 1
+              fi
+            fi
+
+            while :; do
+              STATUS=$(gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" --json status --jq .status)
+              if [ "$STATUS" = "completed" ]; then
+                if [ "$ATTEMPT" -eq 1 ]; then
+                  break
+                fi
+                ARM64_STATE=$(latest_arm64_job_sig "$RUN_ID" || true)
+                ARM64_STATUS=$(printf '%s' "$ARM64_STATE" | cut -d'|' -f2)
+                if [ "$ARM64_STATUS" = "completed" ] && [ "$ARM64_STATE" != "$PREV_SIG" ]; then
+                  break
+                fi
+              fi
+              if [ "$(date +%s)" -ge "$OVERALL_DEADLINE" ]; then
+                echo "::error::等待 Apple 第 ${ATTEMPT}/3 次尝试完成超时（总等待预算 345 分钟已用尽）"
+                exit 1
+              fi
+              sleep 20
+            done
+            RUN_CONCLUSION=$(gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" --json conclusion --jq .conclusion)
+            echo "第 ${ATTEMPT}/3 次尝试 run ${RUN_ID} 完成: conclusion=${RUN_CONCLUSION}"
+
+            JOBS_FILE="$(mktemp)"
+            fetch_run_jobs "$RUN_ID" "$JOBS_FILE"
+            if [ ! -s "$JOBS_FILE" ]; then
+              rm -f "$JOBS_FILE"
+              echo "::error::Apple 第 ${ATTEMPT}/3 次尝试 run 未返回任何 job"
+              exit 1
+            fi
+            if ! classify_jobs "Apple 第 ${ATTEMPT}/3 次实际结果" < "$JOBS_FILE"; then
+              rm -f "$JOBS_FILE"
+              echo "::error::Apple 第 ${ATTEMPT}/3 次尝试存在真实失败（failure/timed_out），立即失败，不重排"
+              exit 1
+            fi
+            if [ "${CLASSIFY_NATIVE_OK:-0}" -eq 1 ]; then
+              NATIVE_RUN_ID="$RUN_ID"
+            fi
+            if [ "${CLASSIFY_FALLBACK_OK:-0}" -eq 1 ]; then
+              FALLBACK_RUN_ID="$RUN_ID"
+            fi
+
+            # 原生 arm64 成功即通过（其他 job 的 cancelled 容忍）；fallback 成功不提前结束，继续重排原生直到 3 次用尽
+            if [ "${CLASSIFY_NATIVE_OK:-0}" -eq 1 ]; then
+              rm -f "$JOBS_FILE"
+              echo "✅ Apple lane 第 ${ATTEMPT}/3 次尝试通过：arm64 原生 job 成功（cancelled 按约定容忍），采用原生产物"
+              FINAL_RUN_ID="$NATIVE_RUN_ID"
+              break
+            fi
+
+            if [ "${CLASSIFY_CANCELLED:-0}" -eq 1 ]; then
+              echo "第 ${ATTEMPT}/3 次尝试判定为 cancelled（无 failure/timed_out）；arm64=${CLASSIFY_ARM64}, fallback=${CLASSIFY_FALLBACK}；该次各 job 有效结论:"
+              cat "$JOBS_FILE"
+              rm -f "$JOBS_FILE"
+              if [ "$ATTEMPT" -lt 3 ]; then
+                if [ "${IS_FORK_PR:-false}" = "true" ]; then
+                  echo "fork PR 的 GITHUB_TOKEN 无 actions: write，跳过 rerun，按现有兜底处理"
+                  if [ -n "$FALLBACK_RUN_ID" ]; then
+                    echo "::warning::fork PR 无法重排，采用回退产物 run ${FALLBACK_RUN_ID}"
+                    FINAL_RUN_ID="$FALLBACK_RUN_ID"
+                    break
+                  fi
+                  echo "::error::fork PR 无法重排且无可用回退产物，显式失败"
+                  exit 1
+                fi
+                if [ "${CLASSIFY_FALLBACK_OK:-0}" -eq 1 ]; then
+                  echo "第 ${ATTEMPT}/3 次尝试：回退产物已生成，但 arm64 原生未成功；按规则不提前判定通过，继续 rerun macos-arm64 为第 $((ATTEMPT+1))/3 次"
+                else
+                  echo "第 ${ATTEMPT}/3 次尝试仅 cancelled，无真实失败，准备 rerun macos-arm64 为第 $((ATTEMPT+1))/3 次"
+                fi
+                ATTEMPT=$((ATTEMPT+1))
+                continue
+              else
+                if [ -n "$NATIVE_RUN_ID" ]; then
+                  echo "::warning::Apple lane 3 次尝试用尽，arm64 原生曾在 run ${NATIVE_RUN_ID} 成功，采用该 run 的原生产物"
+                  FINAL_RUN_ID="$NATIVE_RUN_ID"
+                  break
+                fi
+                if [ -n "$FALLBACK_RUN_ID" ]; then
+                  echo "::warning::Apple lane 3 次尝试用尽仍未获得 arm64 原生 runner，采用回退产物 run ${FALLBACK_RUN_ID}"
+                  FINAL_RUN_ID="$FALLBACK_RUN_ID"
+                  break
+                fi
+                echo "::error::Apple lane 3 次尝试用尽，既未获得 arm64 原生成功也无可用回退产物，显式失败"
+                exit 1
+              fi
+            fi
+
+            rm -f "$JOBS_FILE"
+            echo "::error::Apple lane 第 ${ATTEMPT}/3 次尝试未获得 arm64 原生成功且不满足 cancelled 重排条件（arm64=${CLASSIFY_ARM64}, fallback=${CLASSIFY_FALLBACK}），显式失败"
+            exit 1
+          done
+
+          [ -n "$FINAL_RUN_ID" ] || { echo "::error::Apple lane 未得到最终尝试 run"; exit 1; }
+          echo "最终 Apple 产物来源 run: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${FINAL_RUN_ID}"
+          echo "run-id=${FINAL_RUN_ID}" >> "$GITHUB_OUTPUT"
+
+      - name: 📥 下载最终 Apple 产物（原生或回退）
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPLE_RUN_ID: ${{ steps.wait_apple.outputs.run-id }}
+        run: |
+          set -euo pipefail
+          [ -n "${APPLE_RUN_ID:-}" ] || { echo "::error::缺少最终 Apple run id，无法下载 Apple 产物"; exit 1; }
+          APPLE_ARTIFACTS=(
+            TaiLerDownloader_arm64.dylib
+            TaiLerDownloader_ios_arm64_device.dylib
+            TaiLerDownloader_ios_arm64_simulator.dylib
+          )
+          echo "从 Apple run ${APPLE_RUN_ID} 下载产物到主工作流"
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${APPLE_RUN_ID}/artifacts?per_page=100" --paginate \
+            --jq '.artifacts[] | select(.expired | not) | .name' > apple-run-artifacts.txt
+          for name in "${APPLE_ARTIFACTS[@]}"; do
+            if ! grep -Fxq "$name" apple-run-artifacts.txt; then
+              echo "::error::Apple run ${APPLE_RUN_ID} 中不存在未过期 artifact ${name}"
+              cat apple-run-artifacts.txt
+              exit 1
+            fi
+          done
+          rm -rf apple-artifacts
+          mkdir -p apple-artifacts
+          for name in "${APPLE_ARTIFACTS[@]}"; do
+            dest="apple-artifacts/${name}"
+            mkdir -p "$dest"
+            gh run download "$APPLE_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$name" --dir "$dest"
+            if [ ! -f "${dest}/${name}" ] && [ -f "${dest}/${name}/${name}" ]; then
+              mv "${dest}/${name}/${name}" "${dest}/__moved__.dylib"
+              rm -rf "${dest}/${name}"
+              mv "${dest}/__moved__.dylib" "${dest}/${name}"
+            fi
+            if [ ! -s "${dest}/${name}" ]; then
+              echo "::error::下载 artifact ${name} 后未找到有效文件 ${dest}/${name}"
+              find "$dest" -maxdepth 3 -ls
+              exit 1
+            fi
+            echo "✅ 已下载 ${name} ($(du -h "${dest}/${name}" | cut -f1))"
+          done
+
+      - name: 📤 上传 TaiLerDownloader_arm64.dylib 到主工作流
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TaiLerDownloader_arm64.dylib
+          path: apple-artifacts/TaiLerDownloader_arm64.dylib/TaiLerDownloader_arm64.dylib
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: 📤 上传 TaiLerDownloader_ios_arm64_device.dylib 到主工作流
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TaiLerDownloader_ios_arm64_device.dylib
+          path: apple-artifacts/TaiLerDownloader_ios_arm64_device.dylib/TaiLerDownloader_ios_arm64_device.dylib
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: 📤 上传 TaiLerDownloader_ios_arm64_simulator.dylib 到主工作流
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TaiLerDownloader_ios_arm64_simulator.dylib
+          path: apple-artifacts/TaiLerDownloader_ios_arm64_simulator.dylib/TaiLerDownloader_ios_arm64_simulator.dylib
+          retention-days: 30
+          if-no-files-found: error
 
   # ═══════════════════════════════════════════════════════════════
   #  发布 Release (仅在 tag 推送时触发)
   # ═══════════════════════════════════════════════════════════════
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-desktop, build-macos, build-android, build-ios, test, test-macos]
+    # 必需门禁全部成功才发布；Apple lane 由 apple-gate 判定：
+    # cancelled 容忍不阻塞发布，failure/timed_out 会令 apple-gate 失败从而阻断发布。
+    if: >-
+      ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') &&
+          needs.resolve-deps.result == 'success' &&
+          needs.security-audit.result == 'success' &&
+          needs.linux-x64.result == 'success' &&
+          needs.linux-arm64.result == 'success' &&
+          needs.windows-x64.result == 'success' &&
+          needs.windows-arm64.result == 'success' &&
+          needs.apple-gate.result == 'success' }}
+    needs:
+      - resolve-deps
+      - security-audit
+      - linux-x64
+      - linux-arm64
+      - windows-x64
+      - windows-arm64
+      - apple-gate
     runs-on: ubuntu-latest
     name: 📦 发布 Release
+    timeout-minutes: 30
     permissions:
       contents: write
+      actions: read
 
     steps:
       - name: 📥 下载所有产物
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
 
-      - name: 📦 打包为 7z
+      - name: 🍎 下载 macOS x86_64 Apple 产物（可选）
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPLE_RUN_ID: ${{ needs.apple-gate.outputs.apple_run_id }}
         run: |
+          set -euo pipefail
+          if [ -z "$APPLE_RUN_ID" ]; then
+            echo "::warning::未获取到 Apple run ID，macOS x86_64 可选产物不可用（arm64/iOS 产物已由 gate 上传到主工作流）"
+            exit 0
+          fi
+          if gh run download "$APPLE_RUN_ID" --repo "$GITHUB_REPOSITORY" --dir artifacts --pattern 'TaiLerDownloader.dylib'; then
+            echo "已下载 macOS x86_64 Apple 产物"
+          else
+            echo "::warning::macOS x86_64 可选 Apple 产物不可用，发布包将不包含 x86_64 dylib"
+          fi
+
+      - name: 📦 打包为 7z
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$REF_NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::非法 tag 名称: $REF_NAME"
+            exit 1
+          fi
+
           sudo apt-get install -y p7zip-full
-          mkdir -p release_pkg
+          mkdir -p release_pkg/android release_pkg/ios release_pkg/harmony
 
-          # 桌面平台
-          cp artifacts/TaiLerDownloader.so/TaiLerDownloader.so release_pkg/ 2>/dev/null || true
-          cp artifacts/TaiLerDownloader_arm64.so/TaiLerDownloader_arm64.so release_pkg/ 2>/dev/null || true
-          cp artifacts/TaiLerDownloader.dll/TaiLerDownloader.dll release_pkg/ 2>/dev/null || true
-          cp artifacts/TaiLerDownloader_arm64.dll/TaiLerDownloader_arm64.dll release_pkg/ 2>/dev/null || true
-          cp artifacts/TaiLerDownloader.dylib/TaiLerDownloader.dylib release_pkg/ 2>/dev/null || true
-          cp artifacts/TaiLerDownloader_arm64.dylib/TaiLerDownloader_arm64.dylib release_pkg/ 2>/dev/null || true
+          copy_required() {
+            local src="$1" dst="$2"
+            if [ ! -f "$src" ]; then
+              echo "::error::缺少必需产物: $src"
+              exit 1
+            fi
+            cp "$src" "$dst"
+          }
 
-          # Android
-          mkdir -p release_pkg/android
-          cp artifacts/TaiLerDownloader_android_arm64.so/TaiLerDownloader_android_arm64.so release_pkg/android/ 2>/dev/null || true
-          cp artifacts/TaiLerDownloader_android_armv7.so/TaiLerDownloader_android_armv7.so release_pkg/android/ 2>/dev/null || true
-          cp artifacts/TaiLerDownloader_android_x86_64.so/TaiLerDownloader_android_x86_64.so release_pkg/android/ 2>/dev/null || true
+          copy_optional() {
+            local src="$1" dst="$2"
+            if [ -f "$src" ]; then
+              cp "$src" "$dst"
+              echo "包含可选 Apple 产物: $dst"
+            else
+              echo "::warning::可选 Apple 产物缺失（macOS/iOS runner 不可用或构建失败）: $src"
+            fi
+          }
 
-          # iOS
-          mkdir -p release_pkg/ios
-          cp artifacts/TaiLerDownloader_ios_arm64_device.dylib/TaiLerDownloader_ios_arm64_device.dylib release_pkg/ios/ 2>/dev/null || true
-          cp artifacts/TaiLerDownloader_ios_arm64_simulator.dylib/TaiLerDownloader_ios_arm64_simulator.dylib release_pkg/ios/ 2>/dev/null || true
+          # 桌面平台（Linux/Windows 必需）
+          copy_required artifacts/TaiLerDownloader.so/TaiLerDownloader.so release_pkg/TaiLerDownloader.so
+          copy_required artifacts/TaiLerDownloader_arm64.so/TaiLerDownloader_arm64.so release_pkg/TaiLerDownloader_arm64.so
+          copy_required artifacts/TaiLerDownloader.dll/TaiLerDownloader.dll release_pkg/TaiLerDownloader.dll
+          copy_required artifacts/TaiLerDownloader_arm64.dll/TaiLerDownloader_arm64.dll release_pkg/TaiLerDownloader_arm64.dll
 
-          # 鸿蒙
-          mkdir -p release_pkg/harmony
-          cp artifacts/TaiLerDownloader_harmony_arm64.so/TaiLerDownloader_harmony_arm64.so release_pkg/harmony/ 2>/dev/null || true
-          cp artifacts/TaiLerDownloader_harmony_x86_64.so/TaiLerDownloader_harmony_x86_64.so release_pkg/harmony/ 2>/dev/null || true
+          # 桌面平台（macOS x86_64 可选，arm64 必需：由 gate 统一上传到主工作流）
+          copy_optional artifacts/TaiLerDownloader.dylib/TaiLerDownloader.dylib release_pkg/TaiLerDownloader.dylib
+          copy_required artifacts/TaiLerDownloader_arm64.dylib/TaiLerDownloader_arm64.dylib release_pkg/TaiLerDownloader_arm64.dylib
+
+          # Android（必需）
+          copy_required artifacts/TaiLerDownloader_android_arm64.so/TaiLerDownloader_android_arm64.so release_pkg/android/TaiLerDownloader_android_arm64.so
+          copy_required artifacts/TaiLerDownloader_android_armv7.so/TaiLerDownloader_android_armv7.so release_pkg/android/TaiLerDownloader_android_armv7.so
+          copy_required artifacts/TaiLerDownloader_android_x86_64.so/TaiLerDownloader_android_x86_64.so release_pkg/android/TaiLerDownloader_android_x86_64.so
+
+          # iOS（必需：由 gate 统一上传到主工作流）
+          copy_required artifacts/TaiLerDownloader_ios_arm64_device.dylib/TaiLerDownloader_ios_arm64_device.dylib release_pkg/ios/TaiLerDownloader_ios_arm64_device.dylib
+          copy_required artifacts/TaiLerDownloader_ios_arm64_simulator.dylib/TaiLerDownloader_ios_arm64_simulator.dylib release_pkg/ios/TaiLerDownloader_ios_arm64_simulator.dylib
+
+          # 鸿蒙（必需）
+          copy_required artifacts/TaiLerDownloader_harmony_arm64.so/TaiLerDownloader_harmony_arm64.so release_pkg/harmony/TaiLerDownloader_harmony_arm64.so
+          copy_required artifacts/TaiLerDownloader_harmony_x86_64.so/TaiLerDownloader_harmony_x86_64.so release_pkg/harmony/TaiLerDownloader_harmony_x86_64.so
 
           ls -lhR release_pkg/
 
+          ARCHIVE="TaiLerDownloader-${REF_NAME}.7z"
           cd release_pkg
-          7z a -t7z -m0=lzma2 -mx=9 ../TaiLerDownloader-${{ github.ref_name }}.7z *
+          7z a -t7z -m0=lzma2 -mx=9 "../${ARCHIVE}" *
 
       - name: 🚀 创建 GitHub Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           files: TaiLerDownloader-${{ github.ref_name }}.7z
           generate_release_notes: true
