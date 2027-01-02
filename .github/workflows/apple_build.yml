@@ -161,6 +161,7 @@ jobs:
           path: TaiLerDownloader.dylib
           retention-days: 30
           if-no-files-found: error
+          overwrite: true
 
       - name: 🐍 安装 Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -393,6 +394,11 @@ jobs:
     timeout-minutes: 60
 
     steps:
+      - name: 📝 标注回退构建说明（交叉构建，未运行原生测试）
+        shell: bash
+        run: |
+          echo "::notice::本 job 为 arm64/iOS 回退交叉构建：在 macos-26-intel 上交叉编译生成产物，仅做架构与导出符号静态校验，未运行原生运行时测试。"
+
       - name: 📥 检出代码
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -528,6 +534,91 @@ jobs:
         with:
           name: TaiLerDownloader_ios_arm64_simulator.dylib
           path: TaiLerDownloader_ios_arm64_simulator.dylib
+          retention-days: 30
+          if-no-files-found: error
+          overwrite: true
+
+  # ═══════════════════════════════════════════════════════════════
+  #  x86_64 回退：macos-26-intel 抢不到机器被 cancelled/abandoned 时，在 arm64 runner 上交叉构建
+  #  （产物名与主 job 一致，逐个校验架构与符号，不跑 x86_64 原生运行时测试）
+  # ═══════════════════════════════════════════════════════════════
+  macos-x86_64-fallback:
+    # 与 macos-arm64 同在 macos-26，串行等待两个原生 job 都结束后再运行，避免占用同一 pool 互抢 runner
+    needs: [macos-arm64, macos-x86_64]
+    # 仅当 workflow run 本身未被取消（!cancelled()）且 x86_64 因排队被 cancelled/abandoned 时才回退
+    if: ${{ always() && !cancelled() && (needs.macos-x86_64.result == 'cancelled' || needs.macos-x86_64.result == 'abandoned') }}
+    runs-on: macos-26
+    name: macOS x86_64 回退交叉构建 (macos-26 fallback)
+    timeout-minutes: 45
+
+    steps:
+      - name: 📝 标注回退构建说明（交叉构建，未运行原生测试）
+        shell: bash
+        run: |
+          echo "::notice::本 job 为 macOS x86_64 回退交叉构建：在 macos-26 (arm64) 上交叉编译生成 x86_64 产物，仅做架构与导出符号静态校验，未运行原生运行时测试。"
+
+      - name: 📥 检出代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref || github.ref }}
+
+      - name: 📥 下载临时 Cargo.lock
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cargo-lockfile
+          path: .
+
+      - name: 🦀 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: 🔧 检查系统构建工具 (CMake/Clang/SDK, x86_64 fallback)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --version
+          clang --version
+          xcrun --sdk macosx --show-sdk-path
+
+      - name: 📦 缓存 Cargo (x86_64 fallback on arm64)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-macos-arm64-x86-fallback-cargo-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', '.cargo/**') }}
+          restore-keys: |
+            ${{ runner.os }}-macos-arm64-x86-fallback-cargo-
+
+      - name: 🏗️ [fallback] 交叉编译 macOS x86_64 (x86_64-apple-darwin)
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          set -euo pipefail
+          echo "Target: x86_64-apple-darwin (host: $(uname -m), cross)"
+          rustup target add x86_64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+
+      - name: 📋 [fallback] 重命名并 strip macOS x86_64 产物
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp target/x86_64-apple-darwin/release/libTaiLerDownloader.dylib TaiLerDownloader.dylib
+          strip -S TaiLerDownloader.dylib
+          echo "产物: TaiLerDownloader.dylib ($(du -h TaiLerDownloader.dylib | cut -f1))"
+
+      - name: 🔍 [fallback] 校验 macOS x86_64 产物架构与导出符号
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/validate_artifact.sh --kind macho --arch x86_64 --file TaiLerDownloader.dylib
+
+      - name: 📤 [fallback] 上传 macOS x86_64 产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TaiLerDownloader.dylib
+          path: TaiLerDownloader.dylib
           retention-days: 30
           if-no-files-found: error
           overwrite: true
