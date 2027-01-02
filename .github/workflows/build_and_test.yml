@@ -22,9 +22,9 @@ env:
   RUST_BACKTRACE: 1
   # 固定外部工具链/NDK 版本（与本地脚本约定保持一致）
   ANDROID_NDK_VERSION: "30.0.16248370"
-  OHOS_SDK_VERSION: "v5.0.3"
-  # openharmony-rs/ohos-sdk v5.0.3 的 ohos-sdk-windows_linux-public.tar.gz 校验和
-  OHOS_SDK_SHA256: "17cabf4aa94b02d9ee7366f49988eee549edbf6666a0743974aa5e1562f4cf88"
+  OHOS_SDK_VERSION: "v7.0"
+  # openharmony-rs/ohos-sdk v7.0 的 ohos-sdk-windows_linux-public.tar.gz 校验和
+  OHOS_SDK_SHA256: "130a438cbcddd46a2a5b09ee9925339cddf4cca99223329b860f96a5c72f338f"
 
 jobs:
   # ═══════════════════════════════════════════════════════════════
@@ -168,7 +168,7 @@ jobs:
       - name: 🐍 安装 Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.12'
+          python-version: '3.15'
 
       - name: 🧪 运行基础加载测试 (Linux x86_64)
         run: |
@@ -197,10 +197,10 @@ jobs:
           pip install pytest==9.2.0
           python -m pytest test/ -v --tb=short
 
-      - name: 📦 使用 UPX 5.1.1 压缩 Linux x86_64 产物
+      - name: 📦 使用 UPX 5.3.1 压缩 Linux x86_64 产物
         uses: crazy-max/ghaction-upx@835d1b5f38e9e1d41855ba83b41b81f380a53642 # v4.1.0
         with:
-          version: v5.1.1
+          version: v5.3.1
           files: TaiLerDownloader.so
           args: --best --lzma
 
@@ -331,7 +331,7 @@ jobs:
       - name: 🦀 安装 Rust nightly (OHOS 支持，固定日期)
         uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
         with:
-          toolchain: nightly-2026-12-30
+          toolchain: nightly-2027-01-02
           targets: |
             aarch64-unknown-linux-ohos
             x86_64-unknown-linux-ohos
@@ -457,14 +457,14 @@ jobs:
       - name: 🏗️ 编译并校验 HarmonyOS x86_64
         run: |
           set -euo pipefail
-          cargo +nightly-2026-12-30 build --release --target x86_64-unknown-linux-ohos
+          cargo +nightly-2027-01-02 build --release --target x86_64-unknown-linux-ohos
           cp target/x86_64-unknown-linux-ohos/release/libTaiLerDownloader.so TaiLerDownloader_harmony_x86_64.so
           bash scripts/validate_artifact.sh --kind elf --arch x86_64 --file TaiLerDownloader_harmony_x86_64.so
 
-      - name: 📦 使用 UPX 5.1.1 压缩 HarmonyOS x86_64 产物
+      - name: 📦 使用 UPX 5.3.1 压缩 HarmonyOS x86_64 产物
         uses: crazy-max/ghaction-upx@835d1b5f38e9e1d41855ba83b41b81f380a53642 # v4.1.0
         with:
-          version: v5.1.1
+          version: v5.3.1
           files: TaiLerDownloader_harmony_x86_64.so
           args: --best --lzma
 
@@ -480,14 +480,14 @@ jobs:
       - name: 🏗️ 编译并校验 HarmonyOS arm64
         run: |
           set -euo pipefail
-          cargo +nightly-2026-12-30 build --release --target aarch64-unknown-linux-ohos
+          cargo +nightly-2027-01-02 build --release --target aarch64-unknown-linux-ohos
           cp target/aarch64-unknown-linux-ohos/release/libTaiLerDownloader.so TaiLerDownloader_harmony_arm64.so
           bash scripts/validate_artifact.sh --kind elf --arch arm64 --file TaiLerDownloader_harmony_arm64.so
 
-      - name: 📦 使用 UPX 5.1.1 压缩 HarmonyOS arm64 产物
+      - name: 📦 使用 UPX 5.3.1 压缩 HarmonyOS arm64 产物
         uses: crazy-max/ghaction-upx@835d1b5f38e9e1d41855ba83b41b81f380a53642 # v4.1.0
         with:
-          version: v5.1.1
+          version: v5.3.1
           files: TaiLerDownloader_harmony_arm64.so
           args: --best --lzma
 
@@ -570,7 +570,7 @@ jobs:
       - name: 🐍 安装 Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.12'
+          python-version: '3.15'
 
       - name: 🧪 运行基础加载测试 (Linux arm64)
         run: |
@@ -599,10 +599,10 @@ jobs:
           pip install pytest==9.2.0
           python -m pytest test/ -v --tb=short
 
-      - name: 📦 使用 UPX 5.1.1 压缩 Linux arm64 产物
+      - name: 📦 使用 UPX 5.3.1 压缩 Linux arm64 产物
         uses: crazy-max/ghaction-upx@835d1b5f38e9e1d41855ba83b41b81f380a53642 # v4.1.0
         with:
-          version: v5.1.1
+          version: v5.3.1
           files: TaiLerDownloader_arm64.so
           args: --best --lzma
 
@@ -894,7 +894,7 @@ jobs:
       - name: 🐍 安装 Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.12'
+          python-version: '3.15'
 
       - name: 🧪 运行基础加载测试 (Windows x64)
         shell: bash
@@ -1018,7 +1018,7 @@ jobs:
       - name: 🐍 安装 Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.12'
+          python-version: '3.15'
 
       - name: 🧪 运行基础加载测试 (Windows arm64)
         shell: bash

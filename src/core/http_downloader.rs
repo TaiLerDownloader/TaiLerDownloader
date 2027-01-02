@@ -1300,7 +1300,7 @@ impl Downloader for HTTPDownloader {
                 rs.insert(task.save_path.clone(), merged);
             }
             // 保留随机 staging 临时文件与路径映射，供 pause/resume 或 retry 继续使用
-            let kept = staged.persist();
+            let kept = staged.persist().await?;
             if let Ok(mut map) = active_staging.lock() {
                 map.insert(task.save_path.clone(), kept);
             }
@@ -1317,7 +1317,7 @@ impl Downloader for HTTPDownloader {
             if let Ok(mut rs) = resume_state.lock() {
                 rs.insert(task.save_path.clone(), merged);
             }
-            let kept = staged.persist();
+            let kept = staged.persist().await?;
             if let Ok(mut map) = active_staging.lock() {
                 map.insert(task.save_path.clone(), kept);
             }

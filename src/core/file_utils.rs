@@ -385,19 +385,32 @@ impl StagedFile {
         &self.temp_path
     }
 
-    /// 保留临时文件（用于暂停/失败后的断点续传），返回其路径
-    pub fn persist(mut self) -> PathBuf {
-        self.file.take();
-        self.committed = true;
-        self.temp_path.clone()
-    }
-
-    pub async fn commit(mut self, policy: OverwritePolicy) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    /// 将临时文件已写入的数据 flush 并同步落盘；无持有句柄（续传接管）时重新打开句柄同步
+    async fn sync_data(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         if let Some(mut file) = self.file.take() {
             use tokio::io::AsyncWriteExt;
             file.flush().await.map_err(|e| format!("Failed to flush file: {}", e))?;
             file.sync_all().await.map_err(|e| format!("Failed to sync file: {}", e))?;
+        } else if self.temp_path.exists() {
+            let file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .open(&self.temp_path)
+                .await
+                .map_err(|e| format!("Failed to open staging file for sync: {}", e))?;
+            file.sync_all().await.map_err(|e| format!("Failed to sync file: {}", e))?;
         }
+        Ok(())
+    }
+
+    /// 保留临时文件（用于暂停/失败后的断点续传），返回前确保数据已落盘
+    pub async fn persist(mut self) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
+        self.sync_data().await?;
+        self.committed = true;
+        Ok(self.temp_path.clone())
+    }
+
+    pub async fn commit(mut self, policy: OverwritePolicy) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.sync_data().await?;
         commit_staging_file_sync(&self.temp_path, &self.final_path, policy)
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
         self.committed = true;
@@ -651,7 +664,7 @@ mod tests {
         // O_EXCL：同名文件已存在时独占创建必须失败
         assert!(open_exclusive_staging(&temp).is_err());
         staged.file_mut().write_all(b"data").await.unwrap();
-        let kept = staged.persist();
+        let kept = staged.persist().await.unwrap();
         assert!(kept.exists(), "persist 后临时文件应保留供续传/重试");
         let resumed = StagedFile::from_existing(kept.clone(), &target_str).unwrap();
         resumed.commit(OverwritePolicy::Overwrite).await.unwrap();
