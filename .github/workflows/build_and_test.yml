@@ -2163,14 +2163,18 @@ jobs:
             if [ "$src" != "${dest}/${name}" ]; then
               mv "$src" "${dest}/${name}"
             fi
-            expected_size=$(awk -F'\t' -v n="$name" '$2 == n { print $4; exit }' "$MANIFEST")
+            expected_archive_size=$(awk -F'\t' -v n="$name" '$2 == n { print $4; exit }' "$MANIFEST")
             actual_size=$(stat -c%s "${dest}/${name}")
-            if [ -z "$expected_size" ] || [ "$actual_size" -ne "$expected_size" ] || [ "$actual_size" -le 0 ]; then
-              echo "::error::artifact ${name} 下载后大小校验失败（期望=${expected_size}, 实际=${actual_size}），可能上传中断或下载不完整"
+            if [ -z "$expected_archive_size" ] || [ "$expected_archive_size" -le 0 ]; then
+              echo "::error::artifact ${name} 清单中压缩包大小异常（${expected_archive_size:-missing}），可能上传中断"
+              exit 1
+            fi
+            if [ "$actual_size" -le 0 ]; then
+              echo "::error::artifact ${name} 下载后文件为空，可能上传中断或下载不完整"
               exit 1
             fi
             validate_macho_artifact "${dest}/${name}" "$arch" "Apple artifact ${name}"
-            echo "✅ 已下载并校验 ${name}（arch=${arch}, $(du -h "${dest}/${name}" | cut -f1)）"
+            echo "✅ 已下载并校验 ${name}（arch=${arch}, 解压后 $(du -h "${dest}/${name}" | cut -f1), artifact压缩包=${expected_archive_size} bytes）"
           done
           rm -f "$MANIFEST"
           echo "✅ 4 个 Apple 产物均已校验存在性、未过期、非空、无同名冲突、架构与 C ABI 导出符号"
